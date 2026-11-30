@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:async';
 
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +14,8 @@ import 'package:aicove_flutter/src/core/models/block_status.dart';
 import 'package:aicove_flutter/src/core/models/message_block.dart';
 import 'package:aicove_flutter/src/core/utils/message_formatter.dart';
 import 'package:aicove_flutter/src/features/chat/application/active_stream_projection.dart';
+import 'package:aicove_flutter/src/features/auto_reply/data/proactive_planner.dart';
+import 'package:aicove_flutter/src/features/chat/domain/chat_timeline_deletion.dart';
 import 'package:aicove_flutter/src/features/chat/chat_actions.dart';
 import 'package:aicove_flutter/src/features/chat/chat_layer_providers.dart';
 import 'package:aicove_flutter/src/features/chat/conversation_providers.dart';
@@ -25,10 +29,22 @@ import 'package:aicove_flutter/src/features/settings/app_settings.dart';
 import 'edit_regenerate_audit_test.dart' show AuditHistory, AuditSettings, auditSettings;
 
 class _ControlledSend extends ChatSendService {
-  _ControlledSend(super.ref, this.settings, {required this.emitDelta});
+  _ControlledSend(
+    super.ref,
+    this.settings, {
+    required this.emitDelta,
+    this.fail = false,
+    this.empty = false,
+  });
 
   final AppSettings settings;
   final bool emitDelta;
+  final bool fail;
+  final bool empty;
+  final requests = <(List<String>, String?, DateTime?, bool)>[];
+  String? lastUserContent;
+  int responses = 0;
+  final processedReplies = <String>[];
   final started = Completer<void>();
   final release = Completer<void>();
 
@@ -45,19 +61,41 @@ class _ControlledSend extends ChatSendService {
     bool persistSideEffects = true,
     bool deferReminders = false,
     bool forceInlineImageRoute = false,
-  }) async => ApiConfig(
-        settings: settings,
-        modelFullId: overrideModel ?? settings.defaultModelName,
-        providerApiBase: settings.apiBaseUrl,
-        providerApiKey: null,
-        customConfig: const {},
-        messages: const [],
-        tools: null,
-        enabledPluginIds: null,
-        modelTemperature: null,
-        modelTopP: null,
-        modelContextMessageLimit: null,
-      );
+  }) async {
+    requests.add((
+      history.map((m) => m.id).toList(),
+      userText,
+      requestTime,
+      forceInlineImageRoute,
+    ));
+    return ApiConfig(
+      settings: settings,
+      modelFullId: overrideModel ?? settings.defaultModelName,
+      providerApiBase: settings.apiBaseUrl,
+      providerApiKey: null,
+      customConfig: const {},
+      messages: const [],
+      tools: null,
+      enabledPluginIds: null,
+      modelTemperature: null,
+      modelTopP: null,
+      modelContextMessageLimit: null,
+    );
+  }
+
+  @override
+  Future<ApiCallResult> processAssistantReplyWithPlugins({
+    required Conversation conv,
+    required String rawReplyText,
+  }) async {
+    processedReplies.add(rawReplyText);
+    return ApiCallResult(
+      replyText: rawReplyText,
+      processedText: rawReplyText,
+      pluginEvents: const [],
+      toolResults: const [],
+    );
+  }
 
   @override
   Future<ApiCallResult> executeApiCall({
@@ -73,12 +111,19 @@ class _ControlledSend extends ChatSendService {
     void Function()? onStreamToolCallObserved,
     void Function()? onStreamingFallback,
   }) async {
+    lastUserContent = config.messages.lastOrNull?['content']?.toString();
     if (emitDelta) onStreamTextDelta!('还没结束');
-    started.complete();
+    if (!started.isCompleted) started.complete();
     await release.future;
+    if (fail) throw StateError('generation failed before content');
+    final text = empty
+        ? ''
+        : emitDelta
+        ? '还没结束'
+        : '新回复 ${++responses}';
     return ApiCallResult(
-      replyText: '还没结束',
-      processedText: '还没结束',
+      replyText: text,
+      processedText: text,
       pluginEvents: const [],
       toolResults: const [],
       reasoning: '',
@@ -110,6 +155,200 @@ bool _placeholder(Message m) =>
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  for (final scenario in [
+    'tail',
+    'middle',
+    'failure',
+    'empty',
+    'cancel',
+    'stream',
+    'greeting',
+    'tagged',
+    'delete',
+  ]) {
+    test('proactive round: $scenario', () async {
+      SharedPreferences.setMockInitialValues({});
+      final now = DateTime.now();
+      final database = db.AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(database.close);
+      final conv = Conversation(
+        id: 'proactive',
+        title: 'test',
+        displayName: 'test',
+        createdAt: now,
+        updatedAt: now,
+      );
+      await database
+          .into(database.conversations)
+          .insert(
+            db.ConversationsCompanion.insert(
+              id: conv.id,
+              title: conv.title,
+              displayName: conv.displayName,
+              createdAt: now.millisecondsSinceEpoch,
+              updatedAt: now.millisecondsSinceEpoch,
+            ),
+          );
+      final ids = scenario == 'greeting'
+          ? ['msg_greeting_proactive', 'p1']
+          : scenario == 'tagged'
+          ? ['u1', 'tagged']
+          : ['u1', 'a1', 'p1', 'bg_trigger_p2', 'p3'];
+      for (final (i, id) in ids.indexed) {
+        await database
+            .into(database.messages)
+            .insert(
+              db.MessagesCompanion.insert(
+                id: id,
+                conversationId: conv.id,
+                role: id == 'u1' ? 'user' : 'assistant',
+                content: id == 'u1' ? '旧用户问题' : id,
+                rawPayload: id == 'tagged'
+                    ? Value(
+                        jsonEncode({
+                          'proactive': true,
+                          'proactiveKind': 'new_topic',
+                        }),
+                      )
+                    : const Value.absent(),
+                createdAt: now
+                    .subtract(Duration(minutes: 30 - i))
+                    .millisecondsSinceEpoch,
+              ),
+            );
+      }
+      final settings = auditSettings.copyWith(
+        defaultModelName: 'openai:gpt-4o-mini',
+      );
+      late _ControlledSend send;
+      final container = ProviderContainer(
+        overrides: [
+          databaseProvider.overrideWithValue(database),
+          activeConversationProvider.overrideWith((ref) => conv),
+          appSettingsProvider.overrideWith(
+            () => AuditSettings(Future.value(settings)),
+          ),
+          chatSendServiceProvider.overrideWith(
+            (ref) => send = _ControlledSend(
+              ref,
+              settings,
+              emitDelta: scenario == 'stream',
+              fail: scenario == 'failure',
+              empty: scenario == 'empty',
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.read(chatSendServiceProvider);
+      await container.read(appSettingsProvider.future);
+      final store = container.read(chatHistoryStoreProvider);
+      final actions = container.read(chatActionsProvider);
+      if (scenario == 'delete') {
+        expect(
+          await store.resolveTimelineDeleteRawMessageIds(
+            conv.id,
+            const ChatTimelineDeletePlan(turnAnchorMessageIdsToDelete: ['u1']),
+          ),
+          {'u1', 'a1'},
+        );
+        await store.executeTimelineDeletePlan(
+          conv.id,
+          const ChatTimelineDeletePlan(
+            turnAnchorMessageIdsToDelete: ['bg_trigger_p2'],
+          ),
+        );
+        expect((await store.loadAllRawMessages(conv.id)).map((m) => m.id), [
+          'u1',
+          'a1',
+          'p1',
+          'p3',
+        ]);
+        return;
+      }
+      final index = scenario == 'middle' ? 3 : ids.length - 1;
+      final target = ids[index];
+      expect(await actions.peekTextRegenerate(target), isNull);
+      if (scenario != 'cancel' && scenario != 'stream') send.release.complete();
+      final before = DateTime.now();
+      final pending = actions.regenerate(target, guidance: '换一种说法');
+      if (scenario == 'cancel') {
+        try {
+          await send.started.future.timeout(const Duration(seconds: 5));
+          await actions.interruptCurrentGeneration();
+        } finally {
+          send.release.complete();
+          await pending;
+        }
+      } else if (scenario == 'stream') {
+        try {
+          await send.started.future.timeout(const Duration(seconds: 5));
+          final deadline = DateTime.now().add(const Duration(seconds: 5));
+          while (await store.isRawMessageActive(
+            conversationId: conv.id,
+            messageId: target,
+          )) {
+            if (DateTime.now().isAfter(deadline)) {
+              fail('old reply was not removed after the first delta');
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+          expect(
+            (await store.loadAllRawMessages(conv.id)).map((m) => m.id),
+            ids.take(index),
+          );
+        } finally {
+          send.release.complete();
+          await pending;
+        }
+      } else {
+        await pending;
+      }
+      final after = await store.loadAllRawMessages(conv.id);
+      final beforeTarget = ids.take(index).toList();
+      expect(send.requests.single.$1, beforeTarget);
+      expect(send.requests.single.$3, isNotNull);
+      expect(send.requests.single.$3!.isBefore(before), isFalse);
+      expect(send.requests.single.$4, isTrue);
+      expect(
+        send.lastUserContent,
+        contains(ProactiveTimeText.clock(send.requests.single.$3!)),
+      );
+      expect(
+        send.lastUserContent,
+        allOf(contains('换一种说法'), isNot(contains('旧用户问题'))),
+      );
+      if (['failure', 'empty', 'cancel'].contains(scenario)) {
+        expect(after.map((m) => m.id), ids);
+        return;
+      }
+      expect(container.read(conversationErrorProvider(conv.id)), isNull);
+      expect(send.processedReplies.single, isNotEmpty);
+      expect(after.map((m) => m.id), [...beforeTarget, after.last.id]);
+      expect(after.last.id, isNot(target));
+      expect(after.last.rawPayload, containsPair('proactive', true));
+      expect(
+        after.last.rawPayload,
+        containsPair(
+          'proactiveKind',
+          scenario == 'tagged' ? 'new_topic' : 'continue_chat',
+        ),
+      );
+      if (scenario == 'tail') {
+        final projected = (await store.loadProjectedMessagesFromRawStore(
+          conv.id,
+        )).last;
+        expect(projected.rawPayload, containsPair('proactive', true));
+        expect(await actions.peekTextRegenerate(projected.id), isNull);
+        await actions.regenerate(projected.id);
+        final repeated = await store.loadAllRawMessages(conv.id);
+        expect(repeated.map((m) => m.id), [...beforeTarget, repeated.last.id]);
+        expect(repeated.last.id, isNot(after.last.id));
+        expect(repeated.last.rawPayload, containsPair('proactive', true));
+      }
+    });
+  }
 
   for (final activeChannel in [false, true]) {
     for (final scenario in ['no delta', 'unsealed delta', 'truncate failure']) {

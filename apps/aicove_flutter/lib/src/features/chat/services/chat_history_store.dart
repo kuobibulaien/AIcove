@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
 import '../application/chat_edit.dart';
+import '../application/chat_page_conversation_actions.dart'
+    show ChatPageConversationActions;
 import '../application/chat_media_regeneration.dart';
 
 import 'package:drift/drift.dart';
@@ -372,7 +374,7 @@ class ChatHistoryStore {
     final conversation =
         await _ref.read(conversationRepositoryProvider).getById(conversationId);
     final allMessages = await loadAllRawMessages(conversationId);
-    return _sliceCanonicalContextWindow(
+    return canonicalContextWindow(
       allMessages: allMessages,
       contextStartId: conversation?.contextStartMessageId,
       limit: limit,
@@ -563,7 +565,7 @@ class ChatHistoryStore {
     if (projectedMessages.isEmpty) {
       throw StateError('Empty background projection');
     }
-    final projected = _normalizeProjectedMessagesForStorage(
+    var projected = _normalizeProjectedMessagesForStorage(
       rawMessageId: original.id,
       rawCreatedAt: DateTime.fromMillisecondsSinceEpoch(original.createdAt),
       messages: markNewVoicesUnread(projectedMessages),
@@ -601,6 +603,9 @@ class ChatHistoryStore {
       ...?enriched.rawPayload,
       'bg_reprocessed': true,
     });
+    if (payload['proactive'] == true) {
+      projected = ChatMessageProjectionCodec.applyRunStatus(projected, payload);
+    }
     final encoded = await EmbeddedMediaStore.shared.compactJson(
       jsonEncode(payload),
     );
@@ -662,6 +667,12 @@ class ChatHistoryStore {
   }) async {
     rawMessage = markNewVoicesUnread([rawMessage]).single;
     projectedMessages = markNewVoicesUnread(projectedMessages);
+    if (rawMessage.rawPayload?['proactive'] == true) {
+      projectedMessages = ChatMessageProjectionCodec.applyRunStatus(
+        projectedMessages,
+        rawMessage.rawPayload,
+      );
+    }
     Future<bool> commit() => _db.transaction(() async {
       if (shouldCommit != null && !await shouldCommit()) return false;
       final msgRepo = _ref.read(messageRepositoryProvider);
@@ -1577,25 +1588,66 @@ class ChatHistoryStore {
     if (plan.turnAnchorMessageIdsToDelete.isEmpty) return ids;
     final allRaw = await loadAllRawMessages(conversationId);
     for (final anchor in plan.turnAnchorMessageIdsToDelete) {
-      final rawId = await _timelineEntryRawMessageId(conversationId, anchor);
+      final rawId = await resolveTimelineRawMessageId(conversationId, anchor);
       final index = allRaw.indexWhere((message) => message.id == rawId);
       if (index < 0) continue;
       ids.add(allRaw[index].id);
-      if (allRaw[index].role != 'assistant') continue;
-      var left = index;
-      var right = index;
-      while (left > 0 && allRaw[left - 1].role != 'user') {
-        left--;
+      if (allRaw[index].role == 'assistant') {
+        for (var i = index - 1; i >= 0 && _isPureToolProgress(allRaw[i]); i--) {
+          ids.add(allRaw[i].id);
+        }
+      } else if (allRaw[index].role == 'user') {
+        final tools = <String>[];
+        for (var i = index + 1; i < allRaw.length; i++) {
+          final candidate = allRaw[i];
+          if (candidate.role != 'assistant' ||
+              ChatPageConversationActions.isCharacterGreeting(candidate)) {
+            break;
+          }
+          if (_isPureToolProgress(candidate)) {
+            tools.add(candidate.id);
+            continue;
+          }
+          if (isIndependentAssistantTurn(allRaw, i)) break;
+          ids.addAll(tools);
+          tools.clear();
+          ids.add(candidate.id);
+        }
       }
-      while (right + 1 < allRaw.length && allRaw[right + 1].role != 'user') {
-        right++;
-      }
-      ids.addAll(allRaw.sublist(left, right + 1).map((message) => message.id));
     }
     return ids;
   }
 
-  Future<String> _timelineEntryRawMessageId(
+  static bool _isPureToolProgress(Message message) =>
+      message.role == 'assistant' &&
+      message.content.trim().isEmpty &&
+      message.blocks?.isNotEmpty == true &&
+      message.blocks!.every((block) => block is ToolBlock);
+
+  static bool isIndependentAssistantTurn(List<Message> rawMessages, int index) {
+    final target = rawMessages[index];
+    if (target.role != 'assistant' ||
+        ChatPageConversationActions.isCharacterGreeting(target)) {
+      return false;
+    }
+    if (target.rawPayload?['proactive'] == true ||
+        target.id.startsWith('bg_') ||
+        target.rawPayload?['bg_origin_device_id'] != null) {
+      return true;
+    }
+    for (var i = index - 1; i >= 0; i--) {
+      final previous = rawMessages[i];
+      if (_isPureToolProgress(previous) ||
+          (previous.blocks?.any((block) => block is TaskReceiptBlock) ??
+              false)) {
+        continue;
+      }
+      return previous.role != 'user';
+    }
+    return true;
+  }
+
+  Future<String> resolveTimelineRawMessageId(
     String conversationId,
     String id,
   ) async {
@@ -1631,14 +1683,14 @@ class ChatHistoryStore {
     final pieceIds = <String>[];
     for (final id in plan.projectedMessageIdsToHide) {
       if (!rawIds.contains(
-        await _timelineEntryRawMessageId(conversationId, id),
+        await resolveTimelineRawMessageId(conversationId, id),
       )) {
         projectedIds.add(id);
       }
     }
     for (final id in plan.pieceIdsToHide) {
       if (!rawIds.contains(
-        await _timelineEntryRawMessageId(conversationId, id),
+        await resolveTimelineRawMessageId(conversationId, id),
       )) {
         pieceIds.add(id);
       }
@@ -1832,16 +1884,34 @@ class ChatHistoryStore {
     required String conversationId,
     required String fromMessageId,
   }) async {
-    final lookup = await _loadFrontendMessagesForRangeLookup(
+    final commit = await prepareTruncateFromMessage(
       conversationId: conversationId,
-      anchorMessageId: fromMessageId,
+      fromMessageId: fromMessageId,
     );
-    final range = lookup.range;
-    if (range == null) return;
-    final ids = [
-      for (final message in lookup.messages.skip(range.$1)) message.id,
-    ];
-    await softDeleteMessages(conversationId, ids);
+    await commit();
+  }
+
+  /// Capture raw IDs before generation so newly appended messages are not deleted.
+  Future<Future<void> Function()> prepareTruncateFromMessage({
+    required String conversationId,
+    required String fromMessageId,
+  }) async {
+    final messages = await loadAllRawMessages(conversationId);
+    var index = messages.indexWhere((message) => message.id == fromMessageId);
+    if (index < 0) {
+      final rawId = await resolveTimelineRawMessageId(
+        conversationId,
+        fromMessageId,
+      );
+      index = messages.indexWhere((message) => message.id == rawId);
+    }
+    if (index < 0) return () async {};
+    final ids = [for (final message in messages.skip(index)) message.id];
+    return () => softDeleteMessages(
+      conversationId,
+      ids,
+      clearContextStartIfDeleted: true,
+    );
   }
 
   Future<void> truncateAfterMessage({
@@ -2177,16 +2247,36 @@ class ChatHistoryStore {
     return MessageConverter.fromDb(dbMessage, blocks: blocks);
   }
 
-  List<Message> _sliceCanonicalContextWindow({
+  /// Replay windows end before the target and skip failed or unfinished attempts.
+  static List<Message> canonicalContextWindow({
     required List<Message> allMessages,
     required String? contextStartId,
     required int limit,
+    int? endBefore,
   }) {
-    final contextWindow = sliceConversationContext(allMessages, contextStartId);
-
-    if (limit <= 0 || contextWindow.length <= limit) {
-      return contextWindow;
-    }
+    final topic = sliceConversationContext(allMessages, contextStartId);
+    final contextWindow = endBefore == null
+        ? topic
+        : [
+            for (final message in topic.take(
+              (endBefore - (allMessages.length - topic.length)).clamp(
+                0,
+                topic.length,
+              ),
+            ))
+              if (message.status != 'failed' &&
+                  message.rawPayload?['runStatus'] != 'failed' &&
+                  !(_isPureToolProgress(message) &&
+                      (message.status == 'sending' ||
+                          message.rawPayload?['stopReason'] == 'inProgress' ||
+                          message.blocks!.any(
+                            (block) =>
+                                block.status == BlockStatus.pending ||
+                                block.status == BlockStatus.streaming,
+                          ))))
+                message,
+          ];
+    if (limit <= 0 || contextWindow.length <= limit) return contextWindow;
     return contextWindow.sublist(contextWindow.length - limit);
   }
 

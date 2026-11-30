@@ -4,6 +4,8 @@ import 'package:aicove_agent_kernel/aicove_agent_kernel.dart'
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/app_logger.dart';
+import '../../../core/database/database.dart' show AppDatabase;
+import '../../../core/database/repositories/message_repository.dart';
 import '../../../core/prompts/prompt_builtin_defaults.g.dart';
 import '../../../core/prompts/prompt_template_renderer.dart';
 import '../../agent_context/domain/agent_runtime_contracts.dart';
@@ -262,6 +264,46 @@ class ContextAnalyzer {
     return persona.length <= callWelcomePersonaMaxChars
         ? persona
         : '${persona.substring(0, callWelcomePersonaMaxChars)}…';
+  }
+
+  static Future<({String reminder, DateTime? requestTime})>
+  resolveLiveReminder({
+    required AutoReplyTrigger trigger,
+    required AppDatabase database,
+    required Future<PluginPrompts> Function() loadPrompts,
+  }) async {
+    final prompt = trigger.prompt;
+    if (trigger.source != TriggerSource.aiScheduler) {
+      return (
+        reminder: prompt?.trim().isNotEmpty == true ? prompt! : trigger.title,
+        requestTime: null,
+      );
+    }
+    final now = DateTime.now();
+    final lastUser = await MessageRepository(
+      database,
+    ).getLastMessageByRole(trigger.conversationId, role: 'user');
+    final legacyText = '${trigger.title} ${trigger.prompt ?? ''}';
+    final kind =
+        ProactiveReachOutKind.fromLabel(trigger.reachOutKind) ??
+        (legacyText.contains('换个话题')
+            ? ProactiveReachOutKind.newTopic
+            : legacyText.contains('问候') || legacyText.contains('关心')
+            ? ProactiveReachOutKind.checkIn
+            : ProactiveReachOutKind.continueChat);
+    return (
+      reminder: buildReachOutReminder(
+        kind: kind,
+        fireAt: now,
+        lastUserAt: lastUser == null
+            ? trigger.createdAt
+            : DateTime.fromMillisecondsSinceEpoch(lastUser.createdAt),
+        reminderTemplate: (await loadPrompts()).of(
+          PluginPromptSlot.proactiveReachOutReminder,
+        ),
+      ),
+      requestTime: now,
+    );
   }
 
   /// The reminder the chat model reads when writing the reply ahead of time

@@ -11,6 +11,8 @@ import '../../../../core/models/block_status.dart';
 import '../../../../core/models/message_block.dart';
 import '../../../../core/utils/data_image.dart';
 import '../../../../core/utils/message_formatter.dart';
+import '../../../../features/chat/application/chat_page_conversation_actions.dart'
+    show ChatPageConversationActions;
 import '../../../../features/chat/domain/chat_timeline_deletion.dart';
 import '../../../../features/chat/domain/message.dart';
 import '../../../../features/chat/domain/tool_call_label.dart';
@@ -779,13 +781,22 @@ Message? _itemMessage(ChatMessageListItem item) => switch (item) {
   _ => null,
 };
 
+bool _isExplicitStandaloneAssistant(Message message, String rawId) =>
+    message.rawPayload?['proactive'] == true ||
+    rawId.startsWith('bg_') ||
+    ChatPageConversationActions.isCharacterGreeting(message);
+
 /// Appends a [ChatReplyActionsItem] after the last item of every assistant
-/// turn, i.e. right before the next user message or the end.
+/// turn. Same-source projections and tool-bridged rounds share one row;
+/// standalone replies (greetings, proactive messages, separate turns) split.
 List<ChatMessageListItem> _withReplyActions(List<ChatMessageListItem> items) {
   final result = <ChatMessageListItem>[];
   final turn = <Message>[];
   final turnMessageIds = <String>{};
   var insertAt = 0;
+  String? currentRawId;
+  var bridgedByTool = false;
+  var prevExplicitStandalone = false;
   void flush() {
     if (turn.isNotEmpty) {
       result.insert(
@@ -805,16 +816,50 @@ List<ChatMessageListItem> _withReplyActions(List<ChatMessageListItem> items) {
     }
     turn.clear();
     turnMessageIds.clear();
+    currentRawId = null;
+    bridgedByTool = false;
+    prevExplicitStandalone = false;
   }
 
   for (final item in items) {
     final message = _itemMessage(item);
-    if (message != null && message.role == 'user') flush();
+    if (message != null && message.role == 'user') {
+      flush();
+    } else if (message != null && message.role == 'assistant') {
+      final rawId = message.sourceMessageIdOrSelf;
+      final isToolBridge = _isToolOnly(message);
+      final isExplicitStandalone = _isExplicitStandaloneAssistant(
+        message,
+        rawId,
+      );
+      if (turn.isNotEmpty && rawId != currentRawId) {
+        final shouldMerge =
+            !isExplicitStandalone &&
+            !prevExplicitStandalone &&
+            (isToolBridge || bridgedByTool);
+        if (!shouldMerge) {
+          flush();
+        }
+      }
+      if (rawId != currentRawId) {
+        currentRawId = rawId;
+        bridgedByTool = isToolBridge;
+        prevExplicitStandalone = isExplicitStandalone;
+      } else if (item is! ChatRunStatusItem &&
+          !turn.any((m) => m.id == message.id)) {
+        bridgedByTool = isToolBridge;
+        prevExplicitStandalone =
+            prevExplicitStandalone || isExplicitStandalone;
+      }
+    }
     result.add(item);
     final assistantItem = message != null
         ? message.role == 'assistant'
         : item is ChatTaskRunningItem;
     if (!assistantItem) continue;
+    if (item is ChatTaskRunningItem) {
+      bridgedByTool = true;
+    }
     if (message != null && !turn.any((m) => m.id == message.id)) {
       turn.add(message);
     }

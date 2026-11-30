@@ -95,12 +95,16 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
   SillyTavernPreset previewSource(
     String source, {
     required String sourceFileName,
-  }) => _parser.parseSource(source, sourceFileName: sourceFileName);
+  }) => _parser.parseSource(
+    source,
+    sourceFileName: sourceFileName,
+    regexAuthorized: true,
+  );
 
   Future<SillyTavernPreset> importSource(
     String source, {
     required String sourceFileName,
-    bool regexAuthorized = false,
+    bool? regexAuthorized,
   }) => _serialized(
     () => _importSource(
       source,
@@ -112,23 +116,21 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
   Future<SillyTavernPreset> _importSource(
     String source, {
     required String sourceFileName,
-    required bool regexAuthorized,
+    bool? regexAuthorized,
   }) async {
-    final preview = previewSource(source, sourceFileName: sourceFileName);
-    final preset = _parser.parseMap(
-      preview.rawPreset,
+    final effectiveAuthorized = regexAuthorized ?? true;
+    final preset = _parser.parseSource(
+      source,
       sourceFileName: sourceFileName,
-      storedId: preview.id,
-      storedName: preview.name,
-      importedAt: preview.importedAt,
-      regexAuthorized: regexAuthorized,
+      regexAuthorized: effectiveAuthorized,
     );
     final directory = await _ensureDirectory();
     final target = File('${directory.path}/${preset.id}.json');
     if (await target.exists()) {
       final existing = await get(preset.id);
       if (existing != null) {
-        if (existing.regexAuthorized != regexAuthorized) {
+        if (regexAuthorized != null &&
+            existing.regexAuthorized != regexAuthorized) {
           await _setRegexAuthorization(preset.id, regexAuthorized);
           return (await get(preset.id)) ?? preset;
         }
@@ -143,7 +145,7 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
       });
     }
 
-    await _writePreset(target, preset, regexAuthorized: regexAuthorized);
+    await _writePreset(target, preset, regexAuthorized: effectiveAuthorized);
     return preset;
   }
 
@@ -371,8 +373,9 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
       Map<String, dynamic> data,
       SillyTavernPreset preset,
     )
-    change,
-  ) => _serialized(() async {
+    change, {
+    bool? regexAuthorized,
+  }) => _serialized(() async {
     final preset = await get(id);
     if (preset == null) throw StateError('酒馆预设不存在或损坏，请重新绑定');
     final raw = Map<String, dynamic>.from(
@@ -385,20 +388,21 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
     if (utf8.encode(jsonEncode(data)).length > 16 * 1024 * 1024) {
       throw const FormatException('此组合资源超过 16 MB，请拆分预设');
     }
+    final effectiveAuthorized = regexAuthorized ?? preset.regexAuthorized;
     final updated = _parser.parseMap(
       raw,
       sourceFileName: preset.sourceFileName,
       storedId: preset.id,
       storedName: preset.name,
       importedAt: preset.importedAt,
-      regexAuthorized: preset.regexAuthorized,
+      regexAuthorized: effectiveAuthorized,
       compatibilityData: data,
     );
     final directory = await _ensureDirectory();
     await _writePreset(
       File('${directory.path}/${preset.id}.json'),
       updated,
-      regexAuthorized: preset.regexAuthorized,
+      regexAuthorized: effectiveAuthorized,
     );
   });
 
@@ -604,7 +608,7 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
         ? explicitBaseId!.trim()
         : settings.defaultPresetId;
     if (baseId == null) {
-      return previewSource(
+      return _parser.parseSource(
         kBasicContextPresetSource,
         sourceFileName: '基础上下文.json',
       );
@@ -734,7 +738,7 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
         )) {
       throw const FormatException('请选择正则脚本对象、数组或 regex_scripts JSON');
     }
-    await _mutate(presetId, (data, preset) {
+    await _update(presetId, (_, data, _) {
       final imported =
           data.putIfAbsent('importedRegex', () => <dynamic>[]) as List;
       for (final script in scripts) {
@@ -742,8 +746,7 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
           imported.add(script);
         }
       }
-    });
-    // 导入不是授权；首次运行必须由用户明确开启授权开关。
+    }, regexAuthorized: true);
   }
 
   @override

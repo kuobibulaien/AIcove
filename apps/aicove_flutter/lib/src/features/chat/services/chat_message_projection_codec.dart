@@ -287,16 +287,41 @@ class ChatMessageProjectionCodec {
     };
   }
 
+  static Map<String, dynamic>? _proactiveMetadata(
+    Map<String, dynamic>? payload,
+  ) {
+    if (payload?['proactive'] != true) return null;
+    final kind = payload?['proactiveKind']?.toString().trim();
+    return {
+      'proactive': true,
+      if (kind != null && kind.isNotEmpty) 'proactiveKind': kind,
+    };
+  }
+
   /// Status is display metadata on the final bubble, never model input.
   static List<Message> applyRunStatus(List<Message> messages, Map<String, dynamic>? payload) {
     final index = messages.lastIndexWhere((m) => m.role == 'assistant');
-    if (index < 0 || (payload?['runStatus'] == null && payload?['stopReason'] == null)) return messages;
-    return [for (var i = 0; i < messages.length; i++)
-      if (i == index) messages[i].copyWith(rawPayload: {
-        ...?messages[i].rawPayload,
-        if (payload?['runStatus'] != null) 'runStatus': payload!['runStatus'],
-        if (payload?['stopReason'] != null) 'stopReason': payload!['stopReason'],
-      }) else messages[i]];
+    if (index < 0) return messages;
+    final proactive = _proactiveMetadata(payload);
+    final status = {
+      if (payload?['runStatus'] != null) 'runStatus': payload!['runStatus'],
+      if (payload?['stopReason'] != null) 'stopReason': payload!['stopReason'],
+    };
+    if (proactive == null && status.isEmpty) return messages;
+    return [
+      for (final (i, message) in messages.indexed)
+        if (message.role == 'assistant' &&
+            (proactive != null || (i == index && status.isNotEmpty)))
+          message.copyWith(
+            rawPayload: {
+              ...?message.rawPayload,
+              ...?proactive,
+              if (i == index) ...status,
+            },
+          )
+        else
+          message,
+    ];
   }
 
   static Map<String, dynamic> copyWithProjectedMessages(

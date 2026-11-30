@@ -60,7 +60,7 @@ Future<SillyTavernPreset?> importTavernPresetWithPreview(
         const SizedBox(height: 8),
         Text(
           preview.regexScriptCount > 0
-              ? '导入后可以逐条开关。正则默认不运行，需要到「正则」里手动允许。'
+              ? '导入后正则默认开启，也可以在「正则」里随时开关。'
               : '导入后可以逐条开关。',
           style: TextStyle(fontSize: 13, color: colors.muted),
         ),

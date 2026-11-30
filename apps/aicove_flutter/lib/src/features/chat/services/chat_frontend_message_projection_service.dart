@@ -189,20 +189,16 @@ class ChatFrontendMessageProjectionService {
         }
       }
     }
-    return message.copyWith(
+    final projected = message.copyWith(
       // DB sourceMessageId 是导入来源；展示操作必须指向当前 raw 行。
       sourceMessageId: message.id,
       content: content,
       blocks: blocks,
-      rawPayload: message.role == 'assistant'
-          ? {
-              if (message.rawPayload?['runStatus'] != null)
-                'runStatus': message.rawPayload!['runStatus'],
-              if (message.rawPayload?['stopReason'] != null)
-                'stopReason': message.rawPayload!['stopReason'],
-            }
-          : null,
+      rawPayload: null,
     );
+    return ChatMessageProjectionCodec.applyRunStatus([
+      projected,
+    ], message.rawPayload).single;
   }
 
   // 旧流式投影可能已经缓存了标签：只清显示副本，不回写 raw 或重放表情事件。

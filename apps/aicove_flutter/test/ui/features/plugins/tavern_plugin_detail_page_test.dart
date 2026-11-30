@@ -170,11 +170,18 @@ void main() {
 
       await tapTab(tester, '正则');
       await settle(tester);
+      expect((await tester.runAsync(store.list))!.single.regexAuthorized, isTrue);
       picker.source =
           '{"id":"r","scriptName":"用户替换","findRegex":"猫","replaceString":"狗","placement":[1],"promptOnly":true}';
       await tester.tap(find.text('导入正则'));
       await settle(tester);
       expect(find.text('用户替换'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('regex-authorization')));
+      await settle(tester);
+      expect(
+        (await tester.runAsync(store.list))!.single.regexAuthorized,
+        isFalse,
+      );
       await tester.tap(find.byKey(const ValueKey('regex-authorization')));
       await settle(tester);
       await tester.tap(find.byKey(const ValueKey('regex-r')));

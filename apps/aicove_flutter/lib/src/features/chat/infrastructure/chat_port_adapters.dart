@@ -123,6 +123,15 @@ class ChatHistoryStoreAdapter implements ChatHistoryPort, ChatEditPort {
   }
 
   @override
+  Future<Future<void> Function()> prepareTruncateFromMessage({
+    required String conversationId,
+    required String fromMessageId,
+  }) => _historyStore.prepareTruncateFromMessage(
+    conversationId: conversationId,
+    fromMessageId: fromMessageId,
+  );
+
+  @override
   Future<Future<void> Function()> prepareTruncateAfterMessage({
     required String conversationId,
     required String anchorMessageId,
@@ -210,6 +219,8 @@ class ChatSendServiceAdapter implements ChatSendPort {
     String? overrideModel,
     String? conversationId,
     TraceContext? traceContext,
+    DateTime? requestTime,
+    bool forceInlineImageRoute = false,
   }) {
     return _sendService.prepareApiConfig(
       conv: conv,
@@ -219,6 +230,8 @@ class ChatSendServiceAdapter implements ChatSendPort {
       overrideModel: overrideModel,
       conversationId: conversationId,
       traceContext: traceContext,
+      requestTime: requestTime,
+      forceInlineImageRoute: forceInlineImageRoute,
     );
   }
 
@@ -250,6 +263,15 @@ class ChatSendServiceAdapter implements ChatSendPort {
       onStreamingFallback: onStreamingFallback,
     );
   }
+
+  @override
+  Future<ApiCallResult> processAssistantReplyWithPlugins({
+    required Conversation conv,
+    required String rawReplyText,
+  }) => _sendService.processAssistantReplyWithPlugins(
+    conv: conv,
+    rawReplyText: rawReplyText,
+  );
 
   @override
   AssistantMessageBuildResult buildAssistantMessages({

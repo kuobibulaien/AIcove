@@ -7,12 +7,11 @@ import '../../settings/app_settings.dart';
 
 const SystemReminderService _systemReminderService = SystemReminderService();
 
-/// cachedContent 视为「新鲜」的最大年龄。
-/// 决策（2026-06-13）：短延迟触发器直接发预生成缓存；超过该年龄的缓存
-/// 降级为兜底文案，到点优先即时生成，避免长延迟后发送过时语境。
-/// 2026-10-13 起 AI 调度的触发器把 preparedAt 记为计划发送时间（文案按那一刻
-/// 写成），所以按时发送都算新鲜，只有实际发送比计划晚超过该时长才重写。
+/// 普通触发器直接发送预生成文案的保鲜期，过期后优先即时生成。
 const Duration autoReplyCachedContentMaxAge = Duration(minutes: 60);
+
+/// AI 调度文案以计划时刻为准，超过保鲜期后不得作为发送兜底。
+const Duration autoReplyScheduledCachedContentMaxAge = Duration(minutes: 15);
 
 /// 判断预生成缓存在 [now] 时刻是否仍然新鲜（可直接发送）。
 bool isCachedAutoReplyContentFresh({

@@ -164,6 +164,7 @@ void main() {
     final preset = await presets.importSource(
       _presetSource,
       sourceFileName: 'v.json',
+      regexAuthorized: false,
     );
     const text = '早。<UpdateVariable>x</UpdateVariable>';
     final result = await appendGreeting(text, recipeId: preset.id);

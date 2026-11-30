@@ -118,6 +118,12 @@ class _FakeChatSendPort implements ChatSendPort {
   }
 
   @override
+  Future<ApiCallResult> processAssistantReplyWithPlugins({
+    required Conversation conv,
+    required String rawReplyText,
+  }) => throw UnimplementedError();
+
+  @override
   Future<ApiConfig> prepareApiConfig({
     required Conversation conv,
     required List<Message> history,
@@ -126,6 +132,8 @@ class _FakeChatSendPort implements ChatSendPort {
     String? overrideModel,
     String? conversationId,
     traceContext,
+    DateTime? requestTime,
+    bool forceInlineImageRoute = false,
   }) async {
     prepareApiConfigOverrideModels.add(overrideModel);
     prepareApiConfigHistories.add(List<Message>.from(history));

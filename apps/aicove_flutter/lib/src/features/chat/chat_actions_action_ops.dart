@@ -195,6 +195,10 @@ extension ChatActionsActionOps on ChatActions {
     final conv = _ref.read(activeConversationProvider);
     if (conv == null) return null;
     final messages = await _loadConversationMessages(conv.id);
+    if (await _independentAssistantIndex(conv.id, messages, aiMessageId) !=
+        null) {
+      return null;
+    }
     final userMsg = await _findRegenerateSourceUserMessage(
       conv.id,
       messages,
@@ -213,6 +217,24 @@ extension ChatActionsActionOps on ChatActions {
       );
     }
     return userText;
+  }
+
+  Future<int?> _independentAssistantIndex(
+    String convId,
+    List<Message> rawMessages,
+    String messageId,
+  ) async {
+    var index = rawMessages.indexWhere((message) => message.id == messageId);
+    if (index < 0) {
+      final rawId = await _ref
+          .read(chatHistoryStoreProvider)
+          .resolveTimelineRawMessageId(convId, messageId);
+      index = rawMessages.indexWhere((message) => message.id == rawId);
+    }
+    return index >= 0 &&
+            ChatHistoryStore.isIndependentAssistantTurn(rawMessages, index)
+        ? index
+        : null;
   }
 
   Future<Message?> _findRegenerateSourceUserMessage(
@@ -308,6 +330,22 @@ extension ChatActionsActionOps on ChatActions {
       final messages = await _loadConversationMessages(convId);
       final historyReadMs = readClock.elapsedMilliseconds;
       if (!_isGenerationCurrent(convId, runId)) return;
+      final proactiveIndex = await _independentAssistantIndex(
+        convId,
+        messages,
+        aiMessageId,
+      );
+      if (!_isGenerationCurrent(convId, runId)) return;
+      if (proactiveIndex != null) {
+        await _regenerateProactiveTurn(
+          conv: conv,
+          rawMessages: messages,
+          targetIndex: proactiveIndex,
+          runId: runId,
+          guidance: guidance,
+        );
+        return;
+      }
       final userMsg = await _findRegenerateSourceUserMessage(
         convId,
         messages,
@@ -554,6 +592,217 @@ extension ChatActionsActionOps on ChatActions {
         }
       }
     }
+  }
+
+  Future<void> _regenerateProactiveTurn({
+    required Conversation conv,
+    required List<Message> rawMessages,
+    required int targetIndex,
+    required int runId,
+    required String? guidance,
+  }) async {
+    final convId = conv.id;
+    bool isCurrent() => _isGenerationCurrent(convId, runId);
+    final target = rawMessages[targetIndex];
+    await ConversationOwnership.claim(convId);
+    if (!isCurrent()) return;
+    final truncate = await _historyPort.prepareTruncateFromMessage(
+      conversationId: convId,
+      fromMessageId: target.id,
+    );
+    final settings = await _ref.read(appSettingsProvider.future);
+    if (!isCurrent()) return;
+    final latestConv =
+        _ref.read(conversationSnapshotByIdProvider(convId)) ?? conv;
+    final request = await _sendPort.prepareProactiveRegeneration(
+      conv: latestConv,
+      rawMessages: rawMessages,
+      targetIndex: targetIndex,
+      settings: settings,
+      loadPrompts: () => _ref.read(pluginPromptsProvider.future),
+      guidance: guidance,
+    );
+    if (!isCurrent()) return;
+    _StreamPlaceholderDelivery? streamDelivery;
+    Future<void>? removal;
+    Future<void> removeOldReply() => removal ??= () async {
+      await truncate();
+      streamDelivery?.markFirstContentPrepared();
+    }();
+    final delivery = streamDelivery = await _createStreamDelivery(
+      convId: convId,
+      runId: runId,
+      settings: settings,
+      beforeFirstContent: removeOldReply,
+    );
+    var streamCommitted = false;
+    String? newRawId;
+    _setGenerationInterruptCleanup(convId, runId, () async {
+      final partial = delivery.takePartialText();
+      await delivery.removePlaceholders();
+      delivery.dispose();
+      if (partial.trim().isEmpty ||
+          (newRawId != null &&
+              await _ref
+                  .read(chatHistoryStoreProvider)
+                  .isRawMessageActive(
+                    conversationId: convId,
+                    messageId: newRawId,
+                  ))) {
+        return;
+      }
+      final built = _buildProactiveRegenerationResult(
+        ApiCallResult(
+          status: ApiRunStatus.cancelled,
+          replyText: partial,
+          processedText: partial,
+          pluginEvents: const [],
+          toolResults: const [],
+        ),
+        settings,
+        request.kind,
+      );
+      if (built.rawMessage case final raw?) {
+        await removeOldReply();
+        await _historyPort.appendAssistantRawMessage(
+          conversationId: convId,
+          userMessageId: '',
+          rawMessage: raw,
+          projectedMessages: _ref
+              .read(chatFrontendMessageProjectionServiceProvider)
+              .projectMessage(raw),
+          lastMessagePreview: built.lastMessageText,
+        );
+      }
+    });
+    try {
+      if (!isCurrent()) return;
+      await delivery.start();
+      final (generated, _) =
+          await ModelRunScope(
+            purpose: 'proactive_reply',
+            conversationId: convId,
+            turnId: target.id,
+          ).run(
+            () => _executeWithFailover(
+              convId: convId,
+              modelsToTry: const [],
+              settings: settings,
+              buildConfig: (_) async => request.config,
+              execute: (config) => _sendPort.executeApiCall(
+                config: config,
+                sessionId: convId,
+                userText: request.reminder,
+                turnId: target.id,
+                enableStreaming: true,
+                onStreamTextDelta: (delta) {
+                  if (isCurrent() &&
+                      (delivery.receivedDelta || delta.trim().isNotEmpty)) {
+                    delivery.onDelta(delta);
+                  }
+                },
+                onStreamTextReset: () {
+                  if (isCurrent()) delivery.onStreamReset();
+                },
+                onStreamingFallback: () {
+                  if (isCurrent()) delivery.onStreamingFallback();
+                },
+              ),
+            ),
+          );
+      if (!isCurrent()) return;
+      if (generated.rawReplyText.trim().isEmpty) {
+        throw StateError('主动回复重新生成未返回可交付内容');
+      }
+      final processed = await _sendPort.processAssistantReplyWithPlugins(
+        conv: latestConv,
+        rawReplyText: generated.rawReplyText,
+      );
+      if (!isCurrent()) return;
+      final result = ApiCallResult(
+        status: generated.status,
+        stopReason: generated.stopReason,
+        rawReplyText: processed.rawReplyText,
+        replyText: processed.replyText,
+        processedText: processed.processedText,
+        pluginEvents: processed.pluginEvents,
+        pluginContents: processed.pluginContents,
+        toolResults: const [],
+        reasoning: joinRoundReasonings([
+          generated.reasoning,
+          processed.reasoning,
+        ]),
+      );
+      final built = _buildProactiveRegenerationResult(
+        result,
+        settings,
+        request.kind,
+      );
+      if (built.rawMessage == null || built.messages.isEmpty) {
+        throw StateError('主动回复重新生成未返回可交付内容');
+      }
+      newRawId = built.rawMessage!.id;
+      await removeOldReply();
+      if (!isCurrent()) return;
+      final finalText = _resolveFinalStreamText(result, built);
+      if (delivery.canFinalizeWith(finalText: finalText)) {
+        await delivery.finalize(finalText: finalText);
+        if (!isCurrent()) return;
+        await _commitStreamDelivery(
+          streamDelivery: delivery,
+          runId: runId,
+          convId: convId,
+          userMsgId: '',
+          buildResult: built,
+          replyText: result.rawReplyText,
+          pluginEvents: result.pluginEvents,
+          ttsEnabled: settings.ttsEnabled,
+        );
+        streamCommitted = true;
+      } else {
+        await delivery.removePlaceholders();
+        if (!isCurrent()) return;
+        await _ttsHandler.deliverSegmentedMessages(
+          convId: convId,
+          userMsgId: '',
+          buildResult: built,
+          replyText: result.rawReplyText,
+          pluginEvents: result.pluginEvents,
+          ttsEnabled: settings.ttsEnabled,
+          shouldCommit: isCurrent,
+        );
+      }
+    } finally {
+      try {
+        if (!streamCommitted) await delivery.removePlaceholders();
+      } finally {
+        delivery.dispose();
+      }
+    }
+  }
+
+  AssistantMessageBuildResult _buildProactiveRegenerationResult(
+    ApiCallResult result,
+    AppSettings settings,
+    String kind,
+  ) {
+    final built = _sendPort.buildAssistantMessages(
+      apiResult: result,
+      settings: settings,
+    );
+    final raw = built.rawMessage;
+    if (raw == null) return built;
+    return AssistantMessageBuildResult(
+      rawMessage: raw.copyWith(
+        rawPayload: {
+          ...?raw.rawPayload,
+          'proactive': true,
+          'proactiveKind': kind,
+        },
+      ),
+      messages: built.messages,
+      lastMessageText: built.lastMessageText,
+    );
   }
 
   /// 撤回失败消息：将失败消息的文本回填到输入框，并从会话中删除该消息

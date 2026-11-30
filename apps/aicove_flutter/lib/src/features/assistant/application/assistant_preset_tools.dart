@@ -101,7 +101,7 @@ class AssistantPresetTools extends AssistantToolGroup {
     assistantTool(
       importPresetTool,
       '导入一套酒馆预设（SillyTavern 预设 JSON）：有 url 就直接下载导入；'
-      '没有就在聊天页放一个按钮，让用户选文件。导入的正则默认不运行，要用 aicove_authorize_regex 授权。',
+      '没有就在聊天页放一个按钮，让用户选文件。导入后正则默认开启，可用 aicove_authorize_regex 开关。',
       {'url': _url},
       const [],
       ToolEffect.write,
@@ -111,7 +111,7 @@ class AssistantPresetTools extends AssistantToolGroup {
       addRegex,
       '往预设里加正则脚本：scripts 是酒馆正则 JSON（单个对象或数组，字段 scriptName、findRegex、'
       'replaceString、placement 等），可以是你自己写的，也可以给 url 下载。已有的同样脚本会跳过。'
-      '预设的正则要授权后才运行。',
+      '导入后会自动开启该预设的正则运行开关。',
       {
         'preset_id': _presetId,
         'scripts': {'type': 'string', 'description': '正则 JSON 文本'},

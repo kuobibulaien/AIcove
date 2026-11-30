@@ -4,6 +4,14 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:aicove_flutter/src/features/agent_context/data/silly_tavern_preset_store.dart';
 
+const _presetWithRegex = '''
+{
+  "extensions":{"regex_scripts":[{"id":"r1","findRegex":"x","replaceString":"y","placement":[2]}]},
+  "prompts":[{"identifier":"chatHistory","marker":true}],
+  "prompt_order":[{"order":[{"identifier":"chatHistory","enabled":true}]}]
+}
+''';
+
 void main() {
   test(
     'imports atomically and round-trips raw preset with stable id',
@@ -65,24 +73,42 @@ void main() {
     expect(await store.get('st_preset_aaaaaaaaaaaaaaaaaaaaaaaa'), isNull);
   });
 
-  test('corrupt stored file is ignored so chat can fall back', () async {
+  test('corrupt stored file is ignored and backed up on reimport', () async {
     final temp = await Directory.systemTemp.createTemp('aicove_st_corrupt_');
     addTearDown(() async {
       if (await temp.exists()) await temp.delete(recursive: true);
     });
     final directory = Directory('${temp.path}/aicove/sillytavern_presets');
     await directory.create(recursive: true);
-    const id = 'st_preset_bbbbbbbbbbbbbbbbbbbbbbbb';
-    await File('${directory.path}/$id.json').writeAsString('{broken');
     final store = SillyTavernPresetStore(
       documentsDirectoryResolver: () async => temp,
     );
+    final id = store
+        .previewSource(_presetWithRegex, sourceFileName: 'corrupt.json')
+        .id;
+    await File('${directory.path}/$id.json').writeAsString('{broken');
 
     expect(await store.get(id), isNull);
     expect(await store.list(), isEmpty);
+
+    final rebuilt = await store.importSource(
+      _presetWithRegex,
+      sourceFileName: 'corrupt.json',
+    );
+    expect(rebuilt.id, id);
+    expect(rebuilt.regexAuthorized, isTrue);
+    expect((await store.get(id))?.regexAuthorized, isTrue);
+    final backup = await directory
+        .list()
+        .where(
+          (entry) =>
+              entry.path.startsWith('${directory.path}/$id.json.corrupt-'),
+        )
+        .single;
+    expect(await File(backup.path).readAsString(), '{broken');
   });
 
-  test('regex authorization is persisted and can be revoked', () async {
+  test('preview and new import default to regex authorization', () async {
     final temp = await Directory.systemTemp.createTemp('aicove_st_auth_');
     addTearDown(() async {
       if (await temp.exists()) await temp.delete(recursive: true);
@@ -90,23 +116,76 @@ void main() {
     final store = SillyTavernPresetStore(
       documentsDirectoryResolver: () async => temp,
     );
-    const source = '''
-{
-  "extensions":{"regex_scripts":[{"id":"r1","findRegex":"x","replaceString":"y","placement":[2]}]},
-  "prompts":[{"identifier":"chatHistory","marker":true}],
-  "prompt_order":[{"order":[{"identifier":"chatHistory","enabled":true}]}]
-}
-''';
+    final preview = store.previewSource(
+      _presetWithRegex,
+      sourceFileName: 'authorized.json',
+    );
+    expect(preview.regexAuthorized, isTrue);
 
     final imported = await store.importSource(
-      source,
+      _presetWithRegex,
       sourceFileName: 'authorized.json',
-      regexAuthorized: true,
     );
     expect(imported.regexAuthorized, isTrue);
     expect((await store.get(imported.id))?.regexAuthorized, isTrue);
-
-    expect(await store.setRegexAuthorization(imported.id, false), isTrue);
-    expect((await store.get(imported.id))?.regexAuthorized, isFalse);
   });
+
+  test(
+    'reimport preserves revoked authorization unless explicitly set',
+    () async {
+      final temp = await Directory.systemTemp.createTemp('aicove_st_reimport_');
+      addTearDown(() => temp.delete(recursive: true));
+      final store = SillyTavernPresetStore(
+        documentsDirectoryResolver: () async => temp,
+      );
+      final imported = await store.importSource(
+        _presetWithRegex,
+        sourceFileName: 'reimport.json',
+      );
+
+      expect(await store.setRegexAuthorization(imported.id, false), isTrue);
+      expect((await store.get(imported.id))?.regexAuthorized, isFalse);
+
+      final reimported = await store.importSource(
+        _presetWithRegex,
+        sourceFileName: 'reimport.json',
+      );
+      expect(reimported.regexAuthorized, isFalse);
+      expect((await store.get(imported.id))?.regexAuthorized, isFalse);
+
+      final authorized = await store.importSource(
+        _presetWithRegex,
+        sourceFileName: 'reimport.json',
+        regexAuthorized: true,
+      );
+      expect(authorized.regexAuthorized, isTrue);
+      expect((await store.get(imported.id))?.regexAuthorized, isTrue);
+    },
+  );
+
+  test(
+    'standalone regex import persists both script and authorization',
+    () async {
+      final temp = await Directory.systemTemp.createTemp('aicove_st_regex_');
+      addTearDown(() => temp.delete(recursive: true));
+      final store = SillyTavernPresetStore(
+        documentsDirectoryResolver: () async => temp,
+      );
+      final imported = await store.importSource(
+        _presetWithRegex,
+        sourceFileName: 'standalone.json',
+        regexAuthorized: false,
+      );
+      expect((await store.get(imported.id))?.regexAuthorized, isFalse);
+
+      await store.importRegex(
+        imported.id,
+        '{"id":"r2","findRegex":"a","replaceString":"b"}',
+      );
+
+      final loaded = (await store.get(imported.id))!;
+      expect(loaded.regexAuthorized, isTrue);
+      expect(loaded.regexScripts.map((script) => script.id), contains('r2'));
+    },
+  );
 }

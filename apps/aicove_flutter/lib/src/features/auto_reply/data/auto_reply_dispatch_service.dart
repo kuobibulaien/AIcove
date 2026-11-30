@@ -13,6 +13,9 @@ import '../../chat/services/chat_history_store.dart';
 import '../../chat/services/chat_send_service.dart';
 import '../../chat/services/chat_tts_handler.dart';
 import '../../settings/app_settings.dart';
+import '../../chat/services/chat_types.dart' show AssistantMessageBuildResult;
+import '../../plugins/prompts/plugin_prompts.dart';
+import 'context_analyzer.dart';
 import 'auto_reply_agent_helpers.dart';
 import 'auto_reply_claim_store.dart';
 import 'auto_reply_trigger.dart';
@@ -174,6 +177,11 @@ class AutoReplyDispatchService {
       return const AutoReplyDispatchResult.superseded();
     }
 
+    if (claimToken != null && trigger.isOverdue(DateTime.now())) {
+      return const AutoReplyDispatchResult.skipped(
+        AutoReplyTrigger.missedFireWindowReason,
+      );
+    }
     final settings = await _ref.read(appSettingsProvider.future);
     if (trigger.source == TriggerSource.aiScheduler &&
         conversation.blocksPlugin(_triggerPluginId)) {
@@ -306,11 +314,25 @@ class AutoReplyDispatchService {
         conv: conversation,
         rawReplyText: normalizedReply,
       );
-      final buildResult = _chatSendService.buildAssistantMessages(
+      var buildResult = _chatSendService.buildAssistantMessages(
         apiResult: apiResult,
         settings: settings,
       );
-      rawId = buildResult.rawMessage?.id ?? buildResult.messages.firstOrNull?.id;
+      if (buildResult.rawMessage case final raw?) {
+        buildResult = AssistantMessageBuildResult(
+          rawMessage: raw.copyWith(
+            rawPayload: {
+              ...?raw.rawPayload,
+              'proactive': true,
+              if (trigger.reachOutKind case final kind?) 'proactiveKind': kind,
+            },
+          ),
+          messages: buildResult.messages,
+          lastMessageText: buildResult.lastMessageText,
+        );
+      }
+      rawId =
+          buildResult.rawMessage?.id ?? buildResult.messages.firstOrNull?.id;
       if (claimToken != null && rawId != null) {
         await claims.attachDeliveryMessage(trigger.id, claimToken, rawId);
       }
@@ -566,6 +588,8 @@ class AutoReplyDispatchService {
     if (!(await ProactiveOwnership.load()).owns(conversationId) || (await ModelRequestLedger.instance.activeRemoteRunsForConversation(conversationId)).isNotEmpty) {
       return AutoReplyDispatchResult.supersededReason;
     }
+    final now = DateTime.now();
+    if (latest.isOverdue(now)) return AutoReplyTrigger.missedFireWindowReason;
     final db = _ref.read(databaseProvider);
     final user =
         await (db.select(db.messages)
@@ -588,6 +612,7 @@ class AutoReplyDispatchService {
           ? null
           : DateTime.fromMillisecondsSinceEpoch(user.createdAt),
       isChatActive: false,
+      now: now,
     )) {
       return 'trigger_context_expired';
     }
@@ -613,7 +638,9 @@ class AutoReplyDispatchService {
     final cachedContent = trigger.cachedContent?.trim();
     final hasCache = cachedContent != null && cachedContent.isNotEmpty;
     final now = DateTime.now();
+    final isScheduled = trigger.source == TriggerSource.aiScheduler;
     final canFallback =
+        !isScheduled &&
         hasCache &&
         isCachedAutoReplyContentFresh(
           preparedAt: trigger.preparedAt,
@@ -622,7 +649,13 @@ class AutoReplyDispatchService {
         );
     final cacheFresh =
         hasCache &&
-        isCachedAutoReplyContentFresh(preparedAt: trigger.preparedAt, now: now);
+        isCachedAutoReplyContentFresh(
+          preparedAt: trigger.preparedAt,
+          now: now,
+          maxAge: isScheduled
+              ? autoReplyScheduledCachedContentMaxAge
+              : autoReplyCachedContentMaxAge,
+        );
     if (cacheFresh) {
       await _appendHistoryLog(
         event: 'dispatch_used_cached_content',
@@ -698,9 +731,11 @@ class AutoReplyDispatchService {
     required AppSettings settings,
   }) async {
     final modelRef = resolveAutoReplyAgentModelRef(settings, conversation);
-    final reminder = trigger.prompt?.trim().isNotEmpty == true
-        ? trigger.prompt!.trim()
-        : trigger.title;
+    final (:reminder, :requestTime) = await ContextAnalyzer.resolveLiveReminder(
+      trigger: trigger,
+      database: _ref.read(databaseProvider),
+      loadPrompts: () => _ref.read(pluginPromptsProvider.future),
+    );
     await _appendHistoryLog(
       event: 'runtime_generation_started',
       message: '开始通过聊天主链路即时生成主动回复',
@@ -728,17 +763,21 @@ class AutoReplyDispatchService {
       );
     }
     try {
-      final replyText = await ModelRunScope(
-        purpose: 'proactive_reply',
-        conversationId: conversation.id,
-        turnId: 'auto_reply_dispatch_${trigger.id}',
-      ).run(
-        () => _ref.read(proactiveReplyGeneratorProvider).generate(
-          conversation: conversation,
-          reminder: reminder,
-          turnId: 'auto_reply_dispatch_${trigger.id}',
-        ),
-      );
+      final replyText =
+          await ModelRunScope(
+            purpose: 'proactive_reply',
+            conversationId: conversation.id,
+            turnId: 'auto_reply_dispatch_${trigger.id}',
+          ).run(
+            () => _ref
+                .read(proactiveReplyGeneratorProvider)
+                .generate(
+                  conversation: conversation,
+                  reminder: reminder,
+                  requestTime: requestTime,
+                  turnId: 'auto_reply_dispatch_${trigger.id}',
+                ),
+          );
       await _appendHistoryLog(
         event: 'runtime_generation_finished',
         message: '聊天主链路已完成即时主动回复生成',

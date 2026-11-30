@@ -246,6 +246,159 @@ void main() {
     );
   });
 
+  test('文档模式普通回复与后续多轮主动回复各自拥有独立操作栏，且位于下一轮时间分割线之前', () {
+    final items = buildChatMessageListItems(
+      messages: [
+        Message(
+          id: 'u1',
+          role: 'user',
+          content: '我先去忙啦',
+          createdAt: DateTime(2026, 10, 22, 10, 0),
+        ),
+        Message(
+          id: 'a1',
+          role: 'assistant',
+          content: '好，去吧。',
+          createdAt: DateTime(2026, 10, 22, 10, 1),
+        ),
+        Message(
+          id: 'p1_0',
+          sourceMessageId: 'p1',
+          role: 'assistant',
+          content: '忙完没？',
+          createdAt: DateTime(2026, 10, 22, 10, 10),
+        ),
+        Message(
+          id: 'p1_1',
+          sourceMessageId: 'p1',
+          role: 'assistant',
+          content: '给你留了甜点。',
+          createdAt: DateTime(2026, 10, 22, 10, 16),
+        ),
+        Message(
+          id: 'bg_trigger_1',
+          role: 'assistant',
+          content: '外面下雨了。',
+          createdAt: DateTime(2026, 10, 22, 10, 25),
+        ),
+        Message(
+          id: 'p3',
+          role: 'assistant',
+          content: '回来记得带伞。',
+          createdAt: DateTime(2026, 10, 22, 10, 35),
+          rawPayload: const {'proactive': true},
+        ),
+      ],
+      config: _documentConfig,
+      showReplyActions: true,
+    );
+
+    final actions = items.whereType<ChatReplyActionsItem>().toList();
+    expect(actions, hasLength(4));
+
+    expect(actions[0].message.id, 'a1');
+    expect(actions[0].messageIds, ['a1']);
+    expect(actions[0].copyText, '好，去吧。');
+
+    expect(actions[1].message.id, 'p1_1');
+    expect(actions[1].messageIds, ['p1_0', 'p1_1']);
+    expect(actions[1].copyText, '忙完没？\n\n给你留了甜点。');
+
+    expect(actions[2].message.id, 'bg_trigger_1');
+    expect(actions[2].messageIds, ['bg_trigger_1']);
+    expect(actions[2].copyText, '外面下雨了。');
+
+    expect(actions[3].message.id, 'p3');
+    expect(actions[3].messageIds, ['p3']);
+    expect(actions[3].copyText, '回来记得带伞。');
+
+    final nextAfterA1 = items[items.indexOf(actions[0]) + 1];
+    expect(nextAfterA1, isA<ChatTimeDividerItem>());
+    expect(
+      (nextAfterA1 as ChatTimeDividerItem).associatedMessageId,
+      'p1_0',
+    );
+
+    final nextAfterP1 = items[items.indexOf(actions[1]) + 1];
+    expect(nextAfterP1, isA<ChatTimeDividerItem>());
+    expect(
+      (nextAfterP1 as ChatTimeDividerItem).associatedMessageId,
+      'bg_trigger_1',
+    );
+
+    final nextAfterP2 = items[items.indexOf(actions[2]) + 1];
+    expect(nextAfterP2, isA<ChatTimeDividerItem>());
+    expect(
+      (nextAfterP2 as ChatTimeDividerItem).associatedMessageId,
+      'p3',
+    );
+
+    expect(items.last, same(actions[3]));
+  });
+
+  test('角色开场白或无用户消息前缀后紧跟主动回复时各自拥有独立操作栏', () {
+    final greetingItems = buildChatMessageListItems(
+      messages: [
+        Message(
+          id: 'msg_greeting_conv1',
+          role: 'assistant',
+          content: '欢迎回来，今天过得怎么样？',
+          createdAt: DateTime(2026, 10, 22, 9, 0),
+        ),
+        Message(
+          id: 'p1',
+          role: 'assistant',
+          content: '怎么一直没说话？',
+          createdAt: DateTime(2026, 10, 22, 9, 10),
+          rawPayload: const {'proactive': true},
+        ),
+      ],
+      config: _documentConfig,
+      showReplyActions: true,
+    );
+    final greetingActions =
+        greetingItems.whereType<ChatReplyActionsItem>().toList();
+    expect(greetingActions, hasLength(2));
+    expect(greetingActions[0].message.id, 'msg_greeting_conv1');
+    expect(greetingActions[0].messageIds, ['msg_greeting_conv1']);
+    expect(greetingActions[0].copyText, '欢迎回来，今天过得怎么样？');
+    expect(
+      greetingItems[greetingItems.indexOf(greetingActions[0]) + 1],
+      isA<ChatTimeDividerItem>(),
+    );
+    expect(greetingActions[1].message.id, 'p1');
+    expect(greetingActions[1].messageIds, ['p1']);
+    expect(greetingActions[1].copyText, '怎么一直没说话？');
+
+    final noUserPrefixItems = buildChatMessageListItems(
+      messages: [
+        Message(
+          id: 'opening',
+          role: 'assistant',
+          content: '早安。',
+          createdAt: DateTime(2026, 10, 22, 9, 0),
+        ),
+        Message(
+          id: 'bg_1',
+          role: 'assistant',
+          content: '起床了吗？',
+          createdAt: DateTime(2026, 10, 22, 9, 10),
+        ),
+      ],
+      config: _documentConfig,
+      showReplyActions: true,
+    );
+    final noUserPrefixActions =
+        noUserPrefixItems.whereType<ChatReplyActionsItem>().toList();
+    expect(noUserPrefixActions, hasLength(2));
+    expect(noUserPrefixActions[0].message.id, 'opening');
+    expect(noUserPrefixActions[0].messageIds, ['opening']);
+    expect(noUserPrefixActions[0].copyText, '早安。');
+    expect(noUserPrefixActions[1].message.id, 'bg_1');
+    expect(noUserPrefixActions[1].messageIds, ['bg_1']);
+    expect(noUserPrefixActions[1].copyText, '起床了吗？');
+  });
+
   test('没正常结束的回复后面跟一行运行状态，正常完成的没有', () {
     Message reply(String id, Map<String, dynamic>? payload) => Message(
           id: id,

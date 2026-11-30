@@ -431,6 +431,20 @@ class _MemoryChatHistoryPort implements ChatHistoryPort {
   }
 
   @override
+  Future<Future<void> Function()> prepareTruncateFromMessage({
+    required String conversationId,
+    required String fromMessageId,
+  }) async {
+    final index = _messages.indexWhere(
+      (message) => message.id == fromMessageId,
+    );
+    if (index < 0) return () async {};
+    final ids = _messages.skip(index).map((message) => message.id).toSet();
+    return () async =>
+        _messages.removeWhere((message) => ids.contains(message.id));
+  }
+
+  @override
   Future<Future<void> Function()> prepareTruncateAfterMessage({
     required String conversationId,
     required String anchorMessageId,
@@ -505,6 +519,12 @@ class _EditMessageFastPathHistoryPort implements ChatHistoryPort {
     truncateFromMessageCallCount += 1;
     await onTruncateFromMessage?.call();
   }
+
+  @override
+  Future<Future<void> Function()> prepareTruncateFromMessage({
+    required String conversationId,
+    required String fromMessageId,
+  }) async => () async {};
 
   @override
   Future<Future<void> Function()> prepareTruncateAfterMessage({

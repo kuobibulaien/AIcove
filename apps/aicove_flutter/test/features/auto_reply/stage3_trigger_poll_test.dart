@@ -12,6 +12,7 @@ import 'package:aicove_flutter/src/features/auto_reply/data/auto_reply_trigger_c
 import 'package:aicove_flutter/src/features/auto_reply/data/auto_reply_trigger_storage.dart';
 import 'package:aicove_flutter/src/features/auto_reply/data/proactive_call_ledger.dart';
 import 'package:aicove_flutter/src/features/auto_reply/data/conversation_proactive_state_storage.dart';
+import 'package:aicove_flutter/src/features/auto_reply/data/conversation_proactive_state.dart';
 import 'package:aicove_flutter/src/features/chat/conversation_providers.dart';
 import 'package:aicove_flutter/src/features/chat/domain/conversation.dart';
 import 'package:aicove_flutter/src/features/settings/app_settings.dart';
@@ -122,6 +123,122 @@ void main() {
     await controller.pollDueTriggersForTest();
     await Future<void>.delayed(Duration.zero);
   }
+
+  test('overnight auto expiration retains the next morning plan', () async {
+    final now = DateTime.now();
+    String hhmm(DateTime time) =>
+        '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
+    await start(
+      AutoReplySettings(
+        quietHoursEnabled: true,
+        quietHoursStart: hhmm(now.subtract(const Duration(hours: 1))),
+        quietHoursEnd: hhmm(now.add(const Duration(hours: 1))),
+      ),
+    );
+    final stale = _trigger('afternoon').copyWith(
+      source: TriggerSource.aiScheduler,
+      manual: false,
+      allowNight: false,
+      nextFireAt: now.subtract(const Duration(hours: 10)),
+    );
+    final morning = stale.copyWith(
+      id: 'morning',
+      nextFireAt: now.add(const Duration(hours: 4)),
+    );
+    final stateStorage = ConversationProactiveStateStorage();
+    await stateStorage.saveStates({
+      'c': const ConversationProactiveState(
+        conversationId: 'c',
+        pendingAutoTriggerId: 'afternoon',
+      ),
+    });
+    await AutoReplyTriggerStorage().saveTriggers([stale, morning]);
+    final scheduler = container.read(analyzerSchedulerProvider);
+    await scheduler.refreshFromStorage();
+    await poll([stale, morning]);
+    final saved = await AutoReplyTriggerStorage().loadTriggers();
+    expect(saved.first.status, AutoReplyTriggerStatus.expired);
+    expect(saved.first.expireReason, '已错过计划发送时段');
+    expect(saved.last.isActive, isTrue);
+    expect(
+      events.where((e) => e.type == AutoReplyTriggerEventType.fired),
+      isEmpty,
+    );
+    expect(await database.select(database.messages).get(), isEmpty);
+    await scheduler.onAutoTriggerCleared(
+      conversationId: 'c',
+      triggerId: stale.id,
+    );
+    expect(
+      (await stateStorage.loadStates())['c']?.pendingAutoTriggerId,
+      morning.id,
+    );
+  });
+
+  test('rescheduled auto plans expire using their original times', () async {
+    await start(const AutoReplySettings(quietHoursEnabled: false));
+    final now = DateTime.now();
+    final original = now.subtract(const Duration(hours: 2, minutes: 1));
+    final item = _trigger('rescheduled').copyWith(
+      source: TriggerSource.aiScheduler,
+      manual: false,
+      nextFireAt: now,
+    );
+    await poll([
+      AutoReplyTrigger.fromJson({
+        ...item.toJson(),
+        'planned_fire_at': original.toIso8601String(),
+      }),
+      item.copyWith(id: 'legacy', preparedAt: original),
+    ]);
+    final saved = await AutoReplyTriggerStorage().loadTriggers();
+    expect(saved, hasLength(2));
+    for (final trigger in saved) {
+      expect(trigger.status, AutoReplyTriggerStatus.expired);
+      expect(trigger.expireReason, AutoReplyTrigger.missedFireWindowReason);
+    }
+    expect(events.where((e) => e.type == AutoReplyTriggerEventType.fired),
+        isEmpty);
+    expect(await database.select(database.messages).get(), isEmpty);
+  });
+
+  test('retry preserves the initial fire time of a newly created plan', () async {
+    await start(const AutoReplySettings(quietHoursEnabled: false));
+    final controller = container.read(autoReplyTriggersProvider.notifier);
+    final original = DateTime.now().subtract(
+      const Duration(hours: 1, minutes: 59, seconds: 30),
+    );
+    final item = await controller.createTrigger(
+      title: 'Retry',
+      type: AutoReplyTriggerType.fixed,
+      nextFireAt: original,
+      allowNight: true,
+      requireExact: false,
+      delayMinutes: 0,
+      conversationId: 'c',
+      source: TriggerSource.aiScheduler,
+    );
+    expect(item.plannedFireAt, original);
+    await controller.pollDueTriggersForTest();
+    await Future<void>.delayed(Duration.zero);
+    final dispatch = events.singleWhere(
+      (event) => event.type == AutoReplyTriggerEventType.fired,
+    );
+    expect(dispatch.claimToken, isNotNull);
+    await controller.completeTriggeredSend(
+      triggerId: item.id,
+      firedAt: dispatch.timestamp,
+      success: false,
+      retryable: true,
+      reason: 'network failure',
+      claimToken: dispatch.claimToken,
+    );
+    final retry = (await AutoReplyTriggerStorage().loadTriggers()).single;
+    expect(retry.status, AutoReplyTriggerStatus.pending);
+    expect(retry.plannedFireAt, original);
+    expect(retry.nextFireAt, isNot(original));
+    expect(retry.isOverdue(retry.nextFireAt), isTrue);
+  });
 
   test('cached triggers register without network while live tasks require it', () async {
     await start(const AutoReplySettings(quietHoursEnabled: false));

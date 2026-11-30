@@ -18,6 +18,7 @@ void main() {
     lastFiredAt: at,
     contactId: 'legacy',
     prompt: 'prompt',
+    reachOutKind: 'check_in',
     cachedContent: 'cached',
     contextSnapshot: 'snapshot',
     contextLastUserMessageId: 'u',
@@ -34,6 +35,7 @@ void main() {
         lastFiredAt: null,
         contactId: null,
         prompt: null,
+        reachOutKind: null,
         cachedContent: null,
         contextSnapshot: null,
         contextLastUserMessageId: null,
@@ -46,6 +48,7 @@ void main() {
         'last_fired_at',
         'contact_id',
         'prompt',
+        'reach_out_kind',
         'cached_content',
         'context_snapshot',
         'context_last_user_message_id',
@@ -59,6 +62,73 @@ void main() {
       expect(cleared.delayMinutes, 0);
     },
   );
+
+  test('only ordinary automatic triggers expire more than two hours late', () {
+    final automatic = trigger.copyWith(
+      manual: false,
+      source: TriggerSource.aiScheduler,
+    );
+    bool expires(AutoReplyTrigger item, DateTime now) => item.shouldExpire(
+      currentLastUserMessageId: 'u',
+      currentLastUserMessageAt: at,
+      isChatActive: false,
+      now: now,
+    );
+    final deadline = at.add(const Duration(hours: 2));
+    final overdue = deadline.add(const Duration(seconds: 1));
+    expect(expires(automatic, deadline), isFalse);
+    expect(expires(automatic, overdue), isTrue);
+    expect(expires(trigger, overdue), isFalse);
+    expect(
+      expires(
+        automatic.copyWith(priority: AutoReplyTriggerPriority.high),
+        overdue,
+      ),
+      isFalse,
+    );
+    expect(
+      automatic.getExpireReason(
+        currentLastUserMessageId: 'u',
+        currentLastUserMessageAt: at,
+        isChatActive: false,
+        now: overdue,
+      ),
+      '已错过计划发送时段',
+    );
+  });
+
+  test('overdue time survives rescheduling for current and legacy plans', () {
+    final retryAt = at.add(const Duration(hours: 2, minutes: 1));
+    final rescheduled = trigger.copyWith(
+      source: TriggerSource.aiScheduler,
+      manual: false,
+      nextFireAt: retryAt,
+    );
+    final legacy = AutoReplyTrigger.fromJson(rescheduled.toJson());
+    final current = AutoReplyTrigger.fromJson({
+      ...rescheduled.toJson(),
+      'planned_fire_at': at.toIso8601String(),
+      'prepared_at': retryAt.toIso8601String(),
+    });
+    expect(legacy.isOverdue(retryAt), isTrue);
+    expect(current.isOverdue(retryAt), isTrue);
+    expect(current.copyWith(nextFireAt: retryAt).plannedFireAt, at);
+    expect(AutoReplyTrigger.fromJson(current.toJson()).plannedFireAt, at);
+    expect(current.copyWith(plannedFireAt: null).isOverdue(retryAt), isFalse);
+    expect(
+      legacy.copyWith(source: TriggerSource.systemPreset).isOverdue(retryAt),
+      isFalse,
+    );
+  });
+
+  test('reach-out kind round-trips and remains optional for legacy rows', () {
+    expect(
+      AutoReplyTrigger.fromJson(trigger.toJson()).reachOutKind,
+      'check_in',
+    );
+    final legacy = trigger.toJson()..remove('reach_out_kind');
+    expect(AutoReplyTrigger.fromJson(legacy).reachOutKind, isNull);
+  });
 
   test('shouldFire leaves all quiet-hours policy to the configured gate', () {
     expect(trigger.shouldFire(at), isTrue);

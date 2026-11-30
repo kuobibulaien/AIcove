@@ -121,7 +121,7 @@ class PresetRecipeImportController extends AsyncNotifier<void> {
   Future<SillyTavernPreset> importSource(
     String source, {
     required String sourceFileName,
-    bool regexAuthorized = false,
+    bool? regexAuthorized,
   }) async {
     state = const AsyncLoading();
     try {

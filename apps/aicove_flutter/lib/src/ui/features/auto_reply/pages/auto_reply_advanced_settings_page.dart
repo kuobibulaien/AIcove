@@ -255,7 +255,8 @@ class _AutoReplyAdvancedSettingsPageState
     if (!AndroidKeepAliveManager.isSupported) {
       return '仅 Android 生效';
     }
-    if (_keepAliveStatus?.canScheduleExactAlarms == true) {
+    if (current.allowExactAlarm &&
+        _keepAliveStatus?.canScheduleExactAlarms == true) {
       return '系统已允许，提醒会按时送达';
     }
     return current.allowExactAlarm ? '已开启，但系统还没允许' : '提醒更准时，稍微更耗电';

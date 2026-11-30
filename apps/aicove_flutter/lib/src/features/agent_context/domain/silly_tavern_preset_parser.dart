@@ -211,12 +211,8 @@ class SillyTavernPresetParser {
       warnings.addAll(book.warnings);
     }
     final regexScriptCount = regexScripts.length;
-    if (regexScriptCount > 0) {
-      warnings.add(
-        regexAuthorized
-            ? '检测到 $regexScriptCount 条 regex：已授权在请求与显示副本上运行'
-            : '检测到 $regexScriptCount 条 regex：尚未授权，不会改写请求或显示内容',
-      );
+    if (regexScriptCount > 0 && !regexAuthorized) {
+      warnings.add('有 $regexScriptCount 条正则尚未开启，目前不会生效');
     }
     final parameterCompatibility = _classifyTopLevelParameters(body);
     final maxContextTokens = _nullableInt(body['openai_max_context'], min: 1);

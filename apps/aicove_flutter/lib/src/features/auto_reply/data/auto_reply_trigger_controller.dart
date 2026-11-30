@@ -235,6 +235,7 @@ class AutoReplyTriggerController extends AsyncNotifier<List<AutoReplyTrigger>> {
   /// 创建触发器（新版，支持所有新字段）
   /// 由 TriggerPlugin 和 ContextAnalyzer 调用
   Future<AutoReplyTrigger> createTrigger({
+    String? reachOutKind,
     required String title,
     required AutoReplyTriggerType type,
     required DateTime nextFireAt,
@@ -268,12 +269,14 @@ class AutoReplyTriggerController extends AsyncNotifier<List<AutoReplyTrigger>> {
               : AutoReplyTriggerStatus.pending),
       createdAt: DateTime.now(),
       nextFireAt: nextFireAt,
+      plannedFireAt: nextFireAt,
       allowNight: allowNight,
       requireExact: requireExact,
       delayMinutes: delayMinutes,
       manual: source == TriggerSource.userManual ||
           source == TriggerSource.userRequest,
       prompt: prompt,
+      reachOutKind: reachOutKind,
       priority: priority,
       conversationId: normalizedConversationId,
       source: source,
@@ -672,18 +675,26 @@ class AutoReplyTriggerController extends AsyncNotifier<List<AutoReplyTrigger>> {
           }
           continue;
         }
-        final contactSettings = autoReplySettings.forContact(trigger.conversationId);
-        final quietHours = QuietHours.parse(
-          enabled: contactSettings.quietHoursEnabled,
-          start: contactSettings.quietHoursStart,
-          end: contactSettings.quietHoursEnd,
-        );
-        if (quietHours.contains(now) && !trigger.allowNight) {
-          wake(trigger, quietHours.nextEnd(now));
-          continue;
+        if (!trigger.isOverdue(now) && !trigger.allowNight) {
+          final contactSettings = autoReplySettings.forContact(
+            trigger.conversationId,
+          );
+          final quietHours = QuietHours.parse(
+            enabled: contactSettings.quietHoursEnabled,
+            start: contactSettings.quietHoursStart,
+            end: contactSettings.quietHoursEnd,
+          );
+          if (quietHours.contains(now)) {
+            wake(trigger, quietHours.nextEnd(now));
+            continue;
+          }
         }
         if (trigger.shouldFire(dueAt, allowNightOverride: false)) {
-          final reason = await _checkShouldExpire(trigger, activeChatId);
+          final reason = await _checkShouldExpire(
+            trigger,
+            activeChatId,
+            now: now,
+          );
           if (reason != null) {
             await _expireUnderClaim(trigger, reason, now);
           } else {
@@ -720,7 +731,12 @@ class AutoReplyTriggerController extends AsyncNotifier<List<AutoReplyTrigger>> {
   /// 检查触发器是否应该作废
   /// 返回作废原因字符串，如果不应作废则返回 null
   Future<String?> _checkShouldExpire(
-      AutoReplyTrigger trigger, String? activeChatId) async {
+    AutoReplyTrigger trigger,
+    String? activeChatId, {
+    DateTime? now,
+  }) async {
+    now ??= DateTime.now();
+    if (trigger.isOverdue(now)) return AutoReplyTrigger.missedFireWindowReason;
     // 1. 获取触发器绑定的会话
     final targetConvId = trigger.conversationId.isNotEmpty
         ? trigger.conversationId
@@ -752,11 +768,13 @@ class AutoReplyTriggerController extends AsyncNotifier<List<AutoReplyTrigger>> {
       currentLastUserMessageId: currentLastUserMsgId,
       currentLastUserMessageAt: currentLastUserMsgAt,
       isChatActive: isChatActive,
+      now: now,
     )) {
       return trigger.getExpireReason(
         currentLastUserMessageId: currentLastUserMsgId,
         currentLastUserMessageAt: currentLastUserMsgAt,
         isChatActive: isChatActive,
+        now: now,
       );
     }
 
@@ -961,6 +979,7 @@ class AutoReplyTriggerController extends AsyncNotifier<List<AutoReplyTrigger>> {
           return t.copyWith(
             status: AutoReplyTriggerStatus.pending,
             nextFireAt: retryAt,
+            plannedFireAt: t.effectivePlannedFireAt,
             lastFiredAt: null,
             expireReason: reason,
           );

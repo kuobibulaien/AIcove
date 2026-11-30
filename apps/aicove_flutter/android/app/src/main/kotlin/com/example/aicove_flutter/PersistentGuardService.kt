@@ -195,7 +195,6 @@ class PersistentGuardService : Service() {
             lastStartError = null
             if (persistentGuardEnabled) START_STICKY else START_NOT_STICKY
         } catch (t: Throwable) {
-            KeepAliveConfig.setGuardEnabled(this, false)
             generationActive = false
             webAppActive = false
             mainHandler.removeCallbacks(generationTimeoutRunnable)

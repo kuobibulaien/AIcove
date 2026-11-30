@@ -24,7 +24,9 @@ import '../../../core/sync/cloud_setting_policy.dart';
 import '../../../core/database/database_provider.dart';
 import '../../../core/services/android_keep_alive_manager.dart';
 import '../../chat/conversation_providers.dart';
+import '../../plugins/prompts/plugin_prompts.dart';
 import 'analyzer_scheduler.dart';
+import 'context_analyzer.dart';
 import 'auto_reply_trigger_controller.dart';
 import '../../../core/database/repositories/repositories.dart';
 import '../../chat/services/chat_message_processor.dart';
@@ -67,8 +69,9 @@ class BackgroundAssistantStoragePayload {
 
 @visibleForTesting
 BackgroundAssistantStoragePayload buildBackgroundAssistantStoragePayload(
-  String reply,
-) {
+  String reply, {
+  String? reachOutKind,
+}) {
   final rawText = reply.trim();
   // Legacy emoji markup is not registered by the first-party scanner.
   // Normalize only the display input; preserve the original model reply.
@@ -92,7 +95,8 @@ BackgroundAssistantStoragePayload buildBackgroundAssistantStoragePayload(
       pluginEvents: const [],
       toolResults: const [],
     ),
-  );
+  )..['proactive'] = true;
+  if (reachOutKind != null) rawPayload['proactiveKind'] = reachOutKind;
   return BackgroundAssistantStoragePayload(
     rawText: rawText,
     displayText: displayText,
@@ -282,7 +286,10 @@ Future<void> _rescheduleBackgroundTask({
     final triggers = await _historyStorage.loadTriggers();
     await _historyStorage.saveTriggers(triggers.map((trigger) =>
         trigger.id == triggerId && trigger.isActive
-            ? trigger.copyWith(nextFireAt: retryAt)
+            ? trigger.copyWith(
+                nextFireAt: retryAt,
+                plannedFireAt: trigger.effectivePlannedFireAt,
+              )
             : trigger).toList());
   });
 }
@@ -666,8 +673,9 @@ Future<void> _handleActiveReplyTask(Map<String, dynamic> data) async {
     return;
   }
 
-  // 与前台轮询同源的发送门禁：quiet hours / dailyLimit / minInterval。
-  if (triggerId.isNotEmpty) {
+  // 已超时的计划走下面的认领与过期检查，不再被静默时段改期。
+  final gateNow = DateTime.now();
+  if (triggerId.isNotEmpty && !(latestTrigger?.isOverdue(gateNow) ?? false)) {
     final allTriggers = await _loadAllTriggerMaps();
     final triggerMap = allTriggers
         .where((item) => (item['id'] as String?) == triggerId)
@@ -675,7 +683,7 @@ Future<void> _handleActiveReplyTask(Map<String, dynamic> data) async {
     final triggerAllowNight =
         triggerMap.isNotEmpty && triggerMap.first['allow_night'] == true;
     final gate = evaluateBackgroundSendGates(
-      now: DateTime.now(),
+      now: gateNow,
       autoReplySettings: await _loadAutoReplySettingsMap(),
       triggerAllowNight: triggerAllowNight,
       allTriggers: allTriggers,
@@ -788,19 +796,24 @@ Future<void> _handleActiveReplyTask(Map<String, dynamic> data) async {
 
   if (await cancelIfStale()) return;
 
-  // 1. 读取预生成缓存：新鲜缓存直接发送；过期缓存降级为兜底文案
+  // 新鲜缓存直接发送；只有非 AI 调度的过期缓存可用于兜底。
   final cached = triggerId.isEmpty
       ? null
       : await _loadCachedTriggerReply(triggerId, convId);
   final cachedReply = cached?.content;
   final cacheNow = DateTime.now();
+  final isScheduled = cached?.isScheduled ?? false;
   final cacheFresh =
       cached != null &&
       isCachedAutoReplyContentFresh(
         preparedAt: cached.preparedAt,
         now: cacheNow,
+        maxAge: isScheduled
+            ? autoReplyScheduledCachedContentMaxAge
+            : autoReplyCachedContentMaxAge,
       );
   final canFallback =
+      !isScheduled &&
       cached != null &&
       isCachedAutoReplyContentFresh(
         preparedAt: cached.preparedAt,
@@ -873,7 +886,7 @@ Future<void> _handleActiveReplyTask(Map<String, dynamic> data) async {
 
   if (shouldSkipBackgroundActiveReplyForMissingModelConfig(
     apiKey: apiKey,
-    cachedReply: canFallback ? cachedReply : null,
+    cachedReply: cacheFresh || canFallback ? cachedReply : null,
   )) {
     print('[Background] Missing model config, aborting live generation.');
     await _appendHistoryLog(
@@ -949,7 +962,11 @@ Future<void> _handleActiveReplyTask(Map<String, dynamic> data) async {
     throw StateError('后台主动回复生成失败或内容为空');
   }
 
-  final storagePayload = buildBackgroundAssistantStoragePayload(reply);
+  final deliveryTrigger = await _loadBackgroundTrigger(triggerId, convId);
+  final storagePayload = buildBackgroundAssistantStoragePayload(
+    reply,
+    reachOutKind: deliveryTrigger?.reachOutKind,
+  );
 
   // 开始送达：仍持有认领、仍是负责设备才写消息；生成期间被另一方或另一台
   // 设备接管则放弃，避免重复。
@@ -1097,20 +1114,43 @@ Future<String?> _generateLiveReply({
       triggerId: triggerId,
       generate: () async {
         final trigger = await _loadBackgroundTrigger(triggerId, conversationId);
-        final latestReminder = trigger == null
-            ? reminder
-            : (trigger.prompt?.trim().isNotEmpty == true
-                ? trigger.prompt!.trim() : trigger.title);
-        final generate =
-            Zone.current[#backgroundGenerate]
-                as Future<String?> Function(String)?;
-        if (generate != null) return generate(latestReminder);
-        return ModelRunScope(purpose: 'proactive_reply', conversationId: conversationId, turnId: 'auto_reply_background_$triggerId').run(() => generateHeadlessProactiveReply(
-          conversationId: conversationId,
-          reminder: latestReminder,
-          turnId: 'auto_reply_background_$triggerId',
+        final container = ProviderContainer(
           overrides: [databaseProvider.overrideWithValue(db)],
-        ));
+        );
+        try {
+          final request = trigger == null
+              ? (reminder: reminder, requestTime: null)
+              : await ContextAnalyzer.resolveLiveReminder(
+                  trigger: trigger,
+                  database: db,
+                  loadPrompts: () =>
+                      container.read(pluginPromptsProvider.future),
+                );
+          final generate =
+              Zone.current[#backgroundGenerate]
+                  as Future<String?> Function(String)?;
+          if (generate != null) return await generate(request.reminder);
+          final generator = container.read(proactiveReplyGeneratorProvider);
+          final conversation = await generator.loadConversation(conversationId);
+          if (conversation == null) return null;
+          final turnId = 'auto_reply_background_$triggerId';
+          final reply =
+              await ModelRunScope(
+                purpose: 'proactive_reply',
+                conversationId: conversationId,
+                turnId: turnId,
+              ).run(
+                () => generator.generate(
+                  conversation: conversation,
+                  reminder: request.reminder,
+                  requestTime: request.requestTime,
+                  turnId: turnId,
+                ),
+              );
+          return reply.trim().isEmpty ? null : reply;
+        } finally {
+          container.dispose();
+        }
       },
     );
   } catch (e) {
@@ -1200,6 +1240,8 @@ Future<String?> _backgroundDeliveryInvalidReason(
       !ConversationConverter.fromDb(conversation).allowsPlugin('trigger')) {
     return 'trigger_plugin_disabled';
   }
+  final now = DateTime.now();
+  if (trigger.isOverdue(now)) return AutoReplyTrigger.missedFireWindowReason;
   final latestUser =
       await (db.select(db.messages)
             ..where(
@@ -1221,6 +1263,7 @@ Future<String?> _backgroundDeliveryInvalidReason(
             ? null
             : DateTime.fromMillisecondsSinceEpoch(latestUser.createdAt),
         isChatActive: false,
+        now: now,
       )
       ? 'trigger_context_expired'
       : null;
@@ -1682,11 +1725,13 @@ Future<bool> _isTriggerStillActive(
 class _BackgroundCachedReply {
   const _BackgroundCachedReply({
     required this.content,
+    required this.isScheduled,
     this.preparedAt,
     this.action = ProactiveAction.sendMessage,
   });
 
   final String content;
+  final bool isScheduled;
   final DateTime? preparedAt;
   final ProactiveAction action;
 }
@@ -1727,6 +1772,7 @@ Future<_BackgroundCachedReply?> _loadCachedTriggerReply(
       print('[Background] Loaded cached trigger content. triggerId=$triggerId');
       return _BackgroundCachedReply(
         content: cached,
+        isScheduled: map['source'] == TriggerSource.aiScheduler.name,
         preparedAt: preparedAt,
         action: ProactiveAction.fromId(map['action'] as String?),
       );

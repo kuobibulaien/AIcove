@@ -1,3 +1,4 @@
+import 'package:aicove_flutter/src/features/auto_reply/data/proactive_planner.dart';
 import 'dart:convert';
 import 'package:aicove_flutter/src/features/auto_reply/data/auto_reply_dispatch_service.dart';
 import 'package:aicove_flutter/src/features/auto_reply/data/auto_reply_trigger.dart';
@@ -93,14 +94,15 @@ Future<String?> _status() async {
 
 class _Generator extends ProactiveReplyGenerator {
   _Generator(super.ref, this.generateReply);
-  final Future<String> Function(String? reminder) generateReply;
+  final Future<String> Function(String? reminder, DateTime? requestTime)
+  generateReply;
   @override
   Future<String> generate({
     required chat.Conversation conversation,
     required String? reminder,
     required String turnId,
     DateTime? requestTime,
-  }) => generateReply(reminder);
+  }) => generateReply(reminder, requestTime);
 }
 
 void main() {
@@ -167,6 +169,132 @@ void main() {
         expect(await _status(), 'pending');
       },
     );
+
+    test('background wake expires an overdue legacy plan after rescheduling', () async {
+      final now = DateTime.now();
+      final stale = {
+        ..._triggerJson(),
+        'source': 'aiScheduler',
+        'manual': false,
+        'allow_night': false,
+        'next_fire_at': now.toIso8601String(),
+        'prepared_at': now
+            .subtract(const Duration(hours: 10))
+            .toIso8601String(),
+      };
+      final morning = {
+        ...stale,
+        'id': 'morning',
+        'next_fire_at': now.add(const Duration(hours: 4)).toIso8601String(),
+        'prepared_at': now.add(const Duration(hours: 4)).toIso8601String(),
+      };
+      final prefs = await SharedPreferences.getInstance();
+      String hhmm(DateTime time) =>
+          '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
+      await prefs.setString(
+        'aicove.ui_models.v1',
+        jsonEncode({
+          'auto_reply_settings': {
+            'quiet_hours_enabled': true,
+            'quiet_hours_start': hhmm(now.subtract(const Duration(hours: 1))),
+            'quiet_hours_end': hhmm(now.add(const Duration(hours: 1))),
+          },
+        }),
+      );
+      await prefs.setString(_triggerKey, jsonEncode([stale, morning]));
+      await runActiveReplyTaskForTest(
+        task(),
+        generate: (_) async {
+          fail('overdue trigger must not generate');
+        },
+      );
+      final triggers = await AutoReplyTriggerStorage().loadTriggers();
+      expect(triggers.first.status, AutoReplyTriggerStatus.expired);
+      expect(triggers.first.expireReason, '已错过计划发送时段');
+      expect(triggers.last.isActive, isTrue);
+      expect(await _messages(), isEmpty);
+    });
+
+    test(
+      'background refreshes the reminder after a 25-minute delay',
+      () async {
+        final now = DateTime.now();
+        final scheduled = now.subtract(const Duration(minutes: 25));
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(
+          _triggerKey,
+          jsonEncode([
+            {
+              ..._triggerJson(),
+              'source': 'aiScheduler',
+              'manual': false,
+              'next_fire_at': scheduled.toIso8601String(),
+              'prepared_at': scheduled.toIso8601String(),
+              'prompt': '问候：${ProactiveTimeText.clock(scheduled)}',
+            },
+          ]),
+        );
+        String? reminder;
+        await runActiveReplyTaskForTest(
+          {...task(), 'apiKey': 'offline-test'},
+          generate: (value) async {
+            reminder = value;
+            return '即时生成';
+          },
+        );
+        expect(reminder, isNot(contains(ProactiveTimeText.clock(scheduled))));
+        expect(
+          reminder,
+          anyOf(
+            contains(ProactiveTimeText.clock(now)),
+            contains(ProactiveTimeText.clock(DateTime.now())),
+          ),
+        );
+        expect(await _status(), 'fired');
+        final message = (await _messages()).single;
+        expect(message.content, '即时生成');
+        expect(
+          jsonDecode(message.rawPayload!),
+          containsPair('proactive', true),
+        );
+      },
+    );
+
+    for (final hasModel in [true, false]) {
+      test(
+        'background rejects a stale scheduler draft (model: $hasModel)',
+        () async {
+          final scheduled = DateTime.now().subtract(const Duration(minutes: 25));
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString(
+            _triggerKey,
+            jsonEncode([
+              {
+                ..._triggerJson(),
+                'source': 'aiScheduler',
+                'next_fire_at': scheduled.toIso8601String(),
+                'prepared_at': scheduled.toIso8601String(),
+                'cached_content': '旧钟点：${ProactiveTimeText.clock(scheduled)}',
+              },
+            ]),
+          );
+          var attempted = false;
+          final result = await backgroundTaskResultForTest(
+            () => runActiveReplyTaskForTest({
+              ...task(),
+              if (hasModel) 'apiKey': 'offline-test',
+            }, generate: (_) async {
+              attempted = true;
+              throw const SocketException('network failure');
+            }),
+          );
+          expect(attempted, hasModel);
+          expect(result, isFalse);
+          expect(await _status(), 'pending');
+          expect(await _messages(), isEmpty);
+        },
+      );
+    }
 
     test('disabled scheduler plugin cancels cached delivery', () async {
       final prefs = await SharedPreferences.getInstance();
@@ -490,6 +618,7 @@ void main() {
     late Directory directory;
     late PathProviderPlatform previousPaths;
     late Future<String> Function(String?) generate;
+    late DateTime? requestTime;
     late Future<String?> Function() callGate;
     final storage = AutoReplyTriggerStorage();
     setUp(() async {
@@ -499,12 +628,16 @@ void main() {
       previousPaths = PathProviderPlatform.instance;
       PathProviderPlatform.instance = _Paths(directory.path);
       generate = (_) async => '新鲜生成';
+      requestTime = null;
       callGate = () async => null;
       fixture = await SegmentedChatFixture.create(
         historyCount: 0,
         extraOverrides: [
           proactiveReplyGeneratorProvider.overrideWith(
-            (ref) => _Generator(ref, (reminder) => generate(reminder)),
+            (ref) => _Generator(ref, (reminder, time) {
+              requestTime = time;
+              return generate(reminder);
+            }),
           ),
           proactiveCallGateProvider.overrideWith(
             (ref) =>
@@ -553,7 +686,9 @@ void main() {
     for (final age in [const Duration(hours: 2), const Duration(hours: 7)]) {
       test('live failure only uses a six-hour fallback ($age)', () async {
         generate = (_) async => throw StateError('live failed');
-        final result = await dispatch(trigger(age: age));
+        final result = await dispatch(
+          trigger(age: age).copyWith(source: TriggerSource.userRequest),
+        );
         expect(result.success, age.inHours < 6);
         expect(result.retryable, age.inHours > 6);
         final messages = await fixture.database
@@ -587,6 +722,65 @@ void main() {
       );
       expect(await unread(), 1);
     });
+    test('foreground network failure never sends a stale scheduler draft', () async {
+      const age = Duration(minutes: 25);
+      final scheduled = DateTime.now().subtract(age);
+      generate = (_) async => throw const SocketException('network failure');
+      final result = await dispatch(
+        trigger(age: age).copyWith(
+          manual: false,
+          nextFireAt: scheduled,
+          cachedContent: '旧钟点：${ProactiveTimeText.clock(scheduled)}',
+        ),
+      );
+      expect(requestTime, isNotNull);
+      expect(result.success, isFalse);
+      expect(result.retryable, isTrue);
+      expect(
+        (await storage.loadTriggers()).single.status,
+        AutoReplyTriggerStatus.pending,
+      );
+      expect(
+        await fixture.database.select(fixture.database.messages).get(),
+        isEmpty,
+      );
+    });
+
+    test('foreground live generation refreshes the reminder time', () async {
+      final now = DateTime.now();
+      const age = Duration(minutes: 25);
+      final scheduled = now.subtract(age);
+      String? reminder;
+      generate = (value) async {
+        reminder = value;
+        return '即时生成';
+      };
+      final result = await dispatch(
+        trigger(
+          age: age,
+          prompt: '旧提醒：${ProactiveTimeText.clock(scheduled)}',
+        ).copyWith(
+          manual: false,
+          nextFireAt: scheduled,
+          cachedContent: '旧钟点：${ProactiveTimeText.clock(scheduled)}',
+          reachOutKind: 'new_topic',
+        ),
+      );
+      expect(result.success, isTrue);
+      expect(reminder, isNot(contains(ProactiveTimeText.clock(scheduled))));
+      expect(requestTime, isNotNull);
+      expect(requestTime!.isBefore(now), isFalse);
+      expect(reminder, contains(ProactiveTimeText.clock(requestTime!)));
+      final raw =
+          (await fixture.database.select(fixture.database.messages).get())
+              .single;
+      expect(raw.content, '即时生成');
+      expect(jsonDecode(raw.rawPayload!), containsPair('proactive', true));
+      expect(
+        jsonDecode(raw.rawPayload!),
+        containsPair('proactiveKind', 'new_topic'),
+      );
+    });
     for (final prompt in [null, '  ', '最新内容']) {
       test('empty reminder falls back to title ($prompt)', () async {
         String? reminder;
@@ -595,7 +789,10 @@ void main() {
           return '即时回复';
         };
         final result = await dispatch(
-          trigger(prompt: prompt, age: const Duration(hours: 2)),
+          trigger(
+            prompt: prompt,
+            age: const Duration(hours: 2),
+          ).copyWith(source: TriggerSource.userManual),
         );
         expect(result.success, isTrue);
         expect(reminder, prompt == '最新内容' ? prompt : '记得吃饭');

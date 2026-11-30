@@ -63,12 +63,18 @@ enum TriggerSource {
 
 /// 自动回复触发器
 class AutoReplyTrigger {
+  static const maxAutoTriggerOverdue = Duration(hours: 2);
+  static const missedFireWindowReason = '已错过计划发送时段';
+
   final String id;
   final String title;
   final AutoReplyTriggerType type;
   final AutoReplyTriggerStatus status;
   final DateTime createdAt;
   final DateTime nextFireAt;
+
+  /// 原定发送时间，不随重试或免打扰改期。
+  final DateTime? plannedFireAt;
   final bool allowNight;
   final bool requireExact;
   final int delayMinutes;
@@ -76,6 +82,7 @@ class AutoReplyTrigger {
   final DateTime? lastFiredAt;
   final String? contactId; // 指定联系人ID（兼容旧数据）
   final String? prompt; // 唤醒提示词
+  final String? reachOutKind;
   final AutoReplyTriggerPriority priority;
   final String? cachedContent; // 预生成的消息内容
 
@@ -116,6 +123,7 @@ class AutoReplyTrigger {
     required this.status,
     required this.createdAt,
     required this.nextFireAt,
+    this.plannedFireAt,
     required this.allowNight,
     required this.requireExact,
     required this.delayMinutes,
@@ -124,6 +132,7 @@ class AutoReplyTrigger {
     this.lastFiredAt,
     this.contactId,
     this.prompt,
+    this.reachOutKind,
     this.priority = AutoReplyTriggerPriority.medium,
     this.cachedContent,
     this.contextSnapshot,
@@ -152,6 +161,17 @@ class AutoReplyTrigger {
     return !nextFireAt.isAfter(now);
   }
 
+  DateTime get effectivePlannedFireAt =>
+      plannedFireAt ??
+      (source == TriggerSource.aiScheduler && preparedAt != null
+          ? preparedAt!
+          : nextFireAt);
+
+  bool isOverdue(DateTime now) =>
+      !manual &&
+      priority != AutoReplyTriggerPriority.high &&
+      now.difference(effectivePlannedFireAt) > maxAutoTriggerOverdue;
+
   /// 检查是否应该作废
   /// [currentLastUserMessageId]/[currentLastUserMessageAt] 当前对话里"最后一条用户消息"的标记
   /// [isChatActive] 用户是否正在聊天界面
@@ -159,7 +179,9 @@ class AutoReplyTrigger {
     required String? currentLastUserMessageId,
     required DateTime? currentLastUserMessageAt,
     required bool isChatActive,
+    DateTime? now,
   }) {
+    if (isOverdue(now ?? DateTime.now())) return true;
     if (manual) {
       return false;
     }
@@ -219,7 +241,9 @@ class AutoReplyTrigger {
     required String? currentLastUserMessageId,
     required DateTime? currentLastUserMessageAt,
     required bool isChatActive,
+    DateTime? now,
   }) {
+    if (isOverdue(now ?? DateTime.now())) return missedFireWindowReason;
     final hasNewUserMessage = _checkHasNewUserMessage(
       currentLastUserMessageId: currentLastUserMessageId,
       currentLastUserMessageAt: currentLastUserMessageAt,
@@ -236,6 +260,7 @@ class AutoReplyTrigger {
     AutoReplyTriggerStatus? status,
     DateTime? createdAt,
     DateTime? nextFireAt,
+    Object? plannedFireAt = _unset,
     bool? allowNight,
     bool? requireExact,
     int? delayMinutes,
@@ -243,6 +268,7 @@ class AutoReplyTrigger {
     Object? lastFiredAt = _unset,
     Object? contactId = _unset,
     Object? prompt = _unset,
+    Object? reachOutKind = _unset,
     AutoReplyTriggerPriority? priority,
     Object? cachedContent = _unset,
     Object? contextSnapshot = _unset,
@@ -261,6 +287,9 @@ class AutoReplyTrigger {
       status: status ?? this.status,
       createdAt: createdAt ?? this.createdAt,
       nextFireAt: nextFireAt ?? this.nextFireAt,
+      plannedFireAt: identical(plannedFireAt, _unset)
+          ? this.plannedFireAt
+          : plannedFireAt as DateTime?,
       allowNight: allowNight ?? this.allowNight,
       requireExact: requireExact ?? this.requireExact,
       delayMinutes: delayMinutes ?? this.delayMinutes,
@@ -268,6 +297,9 @@ class AutoReplyTrigger {
       lastFiredAt: identical(lastFiredAt, _unset) ? this.lastFiredAt : lastFiredAt as DateTime?,
       contactId: identical(contactId, _unset) ? this.contactId : contactId as String?,
       prompt: identical(prompt, _unset) ? this.prompt : prompt as String?,
+      reachOutKind: identical(reachOutKind, _unset)
+          ? this.reachOutKind
+          : reachOutKind as String?,
       priority: priority ?? this.priority,
       cachedContent: identical(cachedContent, _unset) ? this.cachedContent : cachedContent as String?,
       contextSnapshot: identical(contextSnapshot, _unset) ? this.contextSnapshot : contextSnapshot as String?,
@@ -289,6 +321,7 @@ class AutoReplyTrigger {
       'status': status.name,
       'created_at': createdAt.toIso8601String(),
       'next_fire_at': nextFireAt.toIso8601String(),
+      'planned_fire_at': plannedFireAt?.toIso8601String(),
       'allow_night': allowNight,
       'require_exact': requireExact,
       'delay_minutes': delayMinutes,
@@ -296,6 +329,7 @@ class AutoReplyTrigger {
       'last_fired_at': lastFiredAt?.toIso8601String(),
       'contact_id': contactId,
       'prompt': prompt,
+      'reach_out_kind': reachOutKind,
       'priority': priority.name,
       'cached_content': cachedContent,
       'context_snapshot': contextSnapshot,
@@ -329,6 +363,7 @@ class AutoReplyTrigger {
       status: _parseStatus(json['status'] as String?),
       createdAt: parse(json['created_at'] as String?),
       nextFireAt: parse(json['next_fire_at'] as String?),
+      plannedFireAt: parseNullable(json['planned_fire_at'] as String?),
       allowNight: json['allow_night'] != false,
       requireExact: json['require_exact'] == true,
       delayMinutes: (json['delay_minutes'] as num?)?.toInt() ?? 30,
@@ -336,6 +371,7 @@ class AutoReplyTrigger {
       lastFiredAt: parseNullable(json['last_fired_at'] as String?),
       contactId: json['contact_id'] as String?,
       prompt: json['prompt'] as String?,
+      reachOutKind: json['reach_out_kind'] as String?,
       priority: _parsePriority(json['priority'] as String?),
       cachedContent: json['cached_content'] as String?,
       contextSnapshot: json['context_snapshot'] as String?,

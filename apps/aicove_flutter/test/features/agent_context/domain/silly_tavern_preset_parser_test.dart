@@ -95,7 +95,7 @@ void main() {
       expect(preset.temperature, 0.85);
       expect(preset.topP, 0.92);
       expect(preset.regexScriptCount, 1);
-      expect(preset.warnings, contains(contains('尚未授权')));
+      expect(preset.warnings, contains(contains('尚未开启')));
     },
   );
 

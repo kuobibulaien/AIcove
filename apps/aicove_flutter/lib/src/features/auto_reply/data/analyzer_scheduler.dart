@@ -282,10 +282,17 @@ class AnalyzerScheduler {
     await _initFuture;
     final current = _states[normalizedConversationId];
     if (current == null) return;
-    final next = current.clearPendingAutoTrigger(
-      triggerId: normalizedTriggerId,
+    final remaining = await _findActiveAiTriggerForConversation(
+      normalizedConversationId,
+      excludeTriggerId: normalizedTriggerId,
+      includePaused: false,
     );
+    if (_disposed || !identical(_states[normalizedConversationId], current)) {
+      return;
+    }
+    final next = current.withPendingAutoTrigger(remaining?.id);
     await _setState(next);
+    if (remaining == null) _scheduleForState(next);
   }
 
   Future<void> onAutoTriggerSendCompleted({
@@ -1003,6 +1010,7 @@ class AnalyzerScheduler {
               .clamp(1, 100000)
               .toInt(),
           prompt: plan.systemReminder,
+          reachOutKind: plan.kind.label,
           priority: plan.priority,
           source: TriggerSource.aiScheduler,
           conversationId: conversationId,
@@ -1037,6 +1045,7 @@ class AnalyzerScheduler {
   Future<AutoReplyTrigger?> _findActiveAiTriggerForConversation(
     String conversationId, {
     String? excludeTriggerId,
+    bool includePaused = true,
   }) async {
     final currentTriggers = await _historyStorage.loadTriggers();
     AutoReplyTrigger? earliest;
@@ -1044,7 +1053,8 @@ class AnalyzerScheduler {
       if (trigger.conversationId != conversationId) continue;
       if (excludeTriggerId != null && trigger.id == excludeTriggerId) continue;
       if (trigger.source != TriggerSource.aiScheduler) continue;
-      if (trigger.isActive || trigger.status == AutoReplyTriggerStatus.paused) {
+      if (trigger.isActive ||
+          (includePaused && trigger.status == AutoReplyTriggerStatus.paused)) {
         if (earliest == null ||
             trigger.nextFireAt.isBefore(earliest.nextFireAt)) {
           earliest = trigger;
