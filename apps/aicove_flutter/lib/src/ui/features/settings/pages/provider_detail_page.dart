@@ -85,8 +85,26 @@ class _ProviderDetailPageState extends ConsumerState<ProviderDetailPage>
     _nameFocusNode = FocusNode();
     _urlFocusNode = FocusNode();
     _pathFocusNode = FocusNode();
-    _keyFocusNode = FocusNode();
+    _keyFocusNode = FocusNode()..addListener(_selectAllKeyOnFocus);
     _restoreWarmCacheFromLoadedSettings();
+  }
+
+  /// 密钥框很窄、看不到整串：点进去时全选，粘贴即整串替换，避免新旧密钥拼在一起。
+  void _selectAllKeyOnFocus() {
+    if (!_keyFocusNode.hasFocus) return;
+    // 等点击手势放好光标之后再全选，否则会被光标位置覆盖。
+    // 用户已拖选或长按选出一段时不覆盖，只替换单纯的光标。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_keyFocusNode.hasFocus) return;
+      final selection = _keyController.selection;
+      if (selection.isValid && !selection.isCollapsed) return;
+      if (_keyController.value.composing.isValid) return;
+      final length = _keyController.text.length;
+      _keyController.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: length,
+      );
+    });
   }
 
   @override
@@ -448,30 +466,42 @@ class _ProviderDetailPageState extends ConsumerState<ProviderDetailPage>
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // 语音格式较多，窄屏放不下时横向滚动。
+              // 语音格式较多，超过 4 项或窄屏放不下时换行平铺，避免裁剪和滑动手势冲突。
               LayoutBuilder(
                 builder: (context, constraints) {
                   final fits =
+                      availableFormats.length <= 4 &&
                       constraints.maxWidth / availableFormats.length >= 84;
-                  final bar = MoeSegmentedControl<ProviderDetailRequestFormat>(
-                    value: selected,
-                    expanded: fits,
-                    segments: availableFormats
-                        .map(
-                          (e) => MoeSegment<ProviderDetailRequestFormat>(
-                            value: e,
-                            label: e.label,
-                          ),
-                        )
-                        .toList(),
-                    onChanged: (value) {
-                      setSheetState(() => selected = value);
-                    },
-                  );
-                  if (fits) return bar;
-                  return SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: bar,
+                  if (fits) {
+                    return MoeSegmentedControl<ProviderDetailRequestFormat>(
+                      value: selected,
+                      segments: availableFormats
+                          .map(
+                            (e) => MoeSegment<ProviderDetailRequestFormat>(
+                              value: e,
+                              label: e.label,
+                            ),
+                          )
+                          .toList(),
+                      onChanged: (value) {
+                        setSheetState(() => selected = value);
+                      },
+                    );
+                  }
+                  return Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final format in availableFormats)
+                        MoeChoiceChip(
+                          size: MoeChoiceChipSize.md,
+                          label: format.label,
+                          selected: format == selected,
+                          onTap: () {
+                            setSheetState(() => selected = format);
+                          },
+                        ),
+                    ],
                   );
                 },
               ),

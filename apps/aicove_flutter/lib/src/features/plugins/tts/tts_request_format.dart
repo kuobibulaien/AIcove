@@ -56,6 +56,8 @@ class TtsRequestFormat {
     defaultBaseUrl: 'https://api.fish.audio/v1',
     // 官方没有列模型接口，取自 /v1/tts 文档 model 请求头的枚举值。
     defaultModels: <String>[
+      's3-pro-free',
+      's3-pro',
       's2.1-pro-free',
       's2.1-pro',
       's2-pro',

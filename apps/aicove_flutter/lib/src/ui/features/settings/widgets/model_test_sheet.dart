@@ -14,13 +14,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../../features/observability/model_request_ledger.dart';
 import '../../../../features/settings/app_settings.dart';
 import '../../../../features/settings/provider_detail/provider_detail_actions.dart';
 import '../../../theme/moe_interaction_theme.dart';
 import '../../../../ui/theme/tokens.dart';
 import '../../../../ui/shared/widgets/index.dart';
 
-/// Uses the shared picker shell; results live inline per row.
+/// Uses the shared picker shell; errors are shown in a merged dialog.
 Future<void> showModelTestSheet(
   BuildContext context,
   WidgetRef ref, {
@@ -64,6 +65,13 @@ class _ModelTestContentState extends State<_ModelTestContent> {
 
   /// null=空闲；queued=排队中；loading=探测中；success/failure=已出结果
   final _states = <String, _ModelTestState>{};
+
+  /// 失败行的原因原文，重测开始时清掉
+  final _errors = <String, String>{};
+
+  /// 本轮并发探测中失败的模型，整批结束后合并弹出一个报错弹窗
+  final _waveFailedModels = <String>{};
+  var _isErrorDialogOpen = false;
   final _queue = <String>[];
   var _running = 0;
 
@@ -99,6 +107,11 @@ class _ModelTestContentState extends State<_ModelTestContent> {
         '';
   }
 
+  String _labelFor(String modelId) {
+    final name = _displayNameFor(modelId);
+    return name.isNotEmpty ? name : modelId;
+  }
+
   String _sortName(String modelId) {
     final name = _displayNameFor(modelId);
     return (name.isEmpty ? modelId : name).toLowerCase();
@@ -123,6 +136,8 @@ class _ModelTestContentState extends State<_ModelTestContent> {
         }
         _queue.add(modelId);
         _states[modelId] = _ModelTestState.queued;
+        _errors.remove(modelId);
+        _waveFailedModels.remove(modelId);
       }
     });
     _pump();
@@ -136,9 +151,65 @@ class _ModelTestContentState extends State<_ModelTestContent> {
       unawaited(
         _runTest(modelId).whenComplete(() {
           _running--;
-          if (mounted) _pump();
+          if (mounted) {
+            _pump();
+            _maybeShowWaveErrors();
+          }
         }),
       );
+    }
+  }
+
+  void _maybeShowWaveErrors() {
+    if (_running > 0 ||
+        _queue.isNotEmpty ||
+        _waveFailedModels.isEmpty ||
+        _isErrorDialogOpen ||
+        !mounted) {
+      return;
+    }
+    final failed = _models
+        .where((m) => _waveFailedModels.contains(m) && _errors.containsKey(m))
+        .toList();
+    _waveFailedModels.clear();
+    if (failed.isEmpty) return;
+    unawaited(_showErrorDialog(failed));
+  }
+
+  Future<void> _showAllErrors() async {
+    if (_isErrorDialogOpen) return;
+    final failed = _models.where(_errors.containsKey).toList();
+    if (failed.isEmpty) return;
+    await _showErrorDialog(failed);
+  }
+
+  Future<void> _showErrorDialog(List<String> modelIds) async {
+    if (_isErrorDialogOpen || !mounted) return;
+    final entries = <({String label, String error})>[
+      for (final modelId in modelIds)
+        if (_errors[modelId] case final error?)
+          (label: _labelFor(modelId), error: error),
+    ];
+    if (entries.isEmpty) return;
+
+    final groups = groupModelTestErrors(entries);
+    final title = entries.length == 1
+        ? '测试失败'
+        : '测试失败 (${entries.length})';
+
+    _isErrorDialogOpen = true;
+    try {
+      await showMeoTalkDialog(
+        context: context,
+        title: title,
+        titleActionText: '复制',
+        onTitleAction: () => _copyError(formatModelTestErrorsForCopy(groups)),
+        showCancelButton: false,
+        confirmText: '知道了',
+        content: _ModelTestErrorDialogContent(groups: groups),
+      );
+    } finally {
+      _isErrorDialogOpen = false;
     }
   }
 
@@ -154,9 +225,23 @@ class _ModelTestContentState extends State<_ModelTestContent> {
       if (mounted) {
         setState(() => _states[modelId] = _ModelTestState.unsupported);
       }
-    } catch (_) {
-      if (mounted) setState(() => _states[modelId] = _ModelTestState.failure);
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _states[modelId] = _ModelTestState.failure;
+          _errors[modelId] = describeModelTestError(
+            error,
+            apiKey: widget.apiKey,
+          );
+          _waveFailedModels.add(modelId);
+        });
+      }
     }
+  }
+
+  Future<void> _copyError(String error) async {
+    await Clipboard.setData(ClipboardData(text: error));
+    if (mounted) MoeToast.success(context, '已复制失败原因');
   }
 
   void _testAll() {
@@ -200,11 +285,37 @@ class _ModelTestContentState extends State<_ModelTestContent> {
           ),
         ),
       ),
-      footer: Text(
-        '已测 ${success + failure}/${_models.length} · 成功 $success · 失败 $failure\n'
-        '绘图、语音模型会真实生成一次，可能计费',
-        textAlign: TextAlign.center,
-        style: TextStyle(color: colors.textSecondary, fontSize: 13),
+      footer: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '已测 ${success + failure}/${_models.length} · 成功 $success · 失败 $failure\n'
+            '绘图、语音模型会真实生成一次，可能计费',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: colors.textSecondary, fontSize: 13),
+          ),
+          if (failure > 0) ...[
+            const SizedBox(height: 6),
+            TextButton(
+              style: withoutHoverFeedback(
+                TextButton.styleFrom(
+                  foregroundColor: colors.toastError,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+              ),
+              onPressed: _showAllErrors,
+              child: Text(
+                '查看报错 ($failure)',
+                style: const TextStyle(fontSize: 13),
+              ),
+            ),
+          ],
+        ],
       ),
       child: CustomScrollView(
         shrinkWrap: true,
@@ -232,9 +343,8 @@ class _ModelTestContentState extends State<_ModelTestContent> {
               sliver: SliverList(
                 delegate: SliverChildBuilderDelegate((context, index) {
                   final modelId = filtered[index];
-                  final displayName = _displayNameFor(modelId);
                   return MoeSettingsRow(
-                    label: displayName.isNotEmpty ? displayName : modelId,
+                    label: _labelFor(modelId),
                     trailingType: MoeSettingsRowTrailing.custom,
                     trailing: _buildStateIcon(_states[modelId], colors),
                     showDivider: index < filtered.length - 1,
@@ -278,6 +388,101 @@ class _ModelTestContentState extends State<_ModelTestContent> {
         );
     }
   }
+}
+
+/// 合并报错弹窗内容：相同报错的模型归为一组，完整显示报错文本并支持划选。
+class _ModelTestErrorDialogContent extends StatelessWidget {
+  const _ModelTestErrorDialogContent({required this.groups});
+
+  final List<ModelTestErrorGroup> groups;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.moeColors;
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (var i = 0; i < groups.length; i++) ...[
+          if (i > 0) const SizedBox(height: 12),
+          Text(
+            groups[i].labels.join('、'),
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: MoeFontWeights.emphasis,
+              color: colors.text,
+            ),
+          ),
+          const SizedBox(height: 6),
+          MoeContentSurface(
+            radius: 12,
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+            child: SizedBox(
+              width: double.infinity,
+              child: SelectableText(
+                groups[i].error,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  height: 1.5,
+                  color: colors.text,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+/// 按相同报错合并后的分组。
+@visibleForTesting
+class ModelTestErrorGroup {
+  const ModelTestErrorGroup({required this.labels, required this.error});
+
+  final List<String> labels;
+  final String error;
+}
+
+/// 将多个失败模型的报错按完全相同的错误文本分组，保留首次出现顺序。
+@visibleForTesting
+List<ModelTestErrorGroup> groupModelTestErrors(
+  List<({String label, String error})> entries,
+) {
+  final grouped = <String, List<String>>{};
+  for (final entry in entries) {
+    grouped.putIfAbsent(entry.error, () => <String>[]).add(entry.label);
+  }
+  return grouped.entries
+      .map((e) => ModelTestErrorGroup(labels: e.value, error: e.key))
+      .toList();
+}
+
+/// 生成供剪贴板复制的完整报错文本。
+@visibleForTesting
+String formatModelTestErrorsForCopy(List<ModelTestErrorGroup> groups) {
+  return groups.map((g) => '${g.labels.join('、')}\n${g.error}').join('\n\n');
+}
+
+/// 把测活异常整理成可读的一句：抹掉密钥，去掉层层包裹的异常前缀，压成单行。
+/// 弹窗中完整展示并支持复制；极长的响应体（如整页 HTML）才截断。
+@visibleForTesting
+String describeModelTestError(Object error, {String apiKey = ''}) {
+  const maxLength = 2000;
+  var text = error.toString();
+  final key = apiKey.trim();
+  if (key.isNotEmpty) text = text.replaceAll(key, '[redacted]');
+  text = redactSecretsInText(text);
+  final prefix = RegExp(
+    r'^\s*(?:Exception|StateError|Bad state|TtsException|模型测试失败)\s*[:：]\s*',
+  );
+  while (prefix.hasMatch(text)) {
+    text = text.replaceFirst(prefix, '');
+  }
+  text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (text.isEmpty) return '未知错误';
+  return text.length > maxLength ? '${text.substring(0, maxLength)}…' : text;
 }
 
 /// 模型测试状态

@@ -1,6 +1,7 @@
 // F group (batch 2 plan §5): the WorkManager task delivers a proactive
 // message exactly once, also when a previous run was killed after writing
 // the message but before marking the trigger fired.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -9,13 +10,28 @@ import 'package:aicove_flutter/src/features/auto_reply/data/incoming_call_notifi
 import 'package:aicove_flutter/src/features/chat/domain/message.dart' as model;
 import 'package:aicove_flutter/src/features/chat/services/chat_frontend_message_projection_service.dart';
 
-import 'package:aicove_flutter/src/core/database/database.dart';
+import 'package:aicove_flutter/src/core/database/database.dart' hide Conversation, MessageBlock;
 import 'package:aicove_flutter/src/core/media/media_store.dart';
 import 'package:aicove_flutter/src/core/sync/cloud_setting_policy.dart';
 import 'package:aicove_flutter/src/features/auto_reply/data/auto_reply_claim_store.dart';
 import 'package:aicove_flutter/src/features/auto_reply/data/background_service.dart';
 import 'package:aicove_flutter/src/features/auto_reply/data/conversation_proactive_state.dart';
 import 'package:aicove_flutter/src/features/auto_reply/data/conversation_proactive_state_storage.dart';
+import 'package:aicove_flutter/src/core/api/request_control.dart';
+import 'package:aicove_flutter/src/core/database/database_provider.dart';
+import 'package:aicove_flutter/src/core/models/block_status.dart';
+import 'package:aicove_flutter/src/core/models/block_type.dart';
+import 'package:aicove_flutter/src/core/models/message_block.dart';
+import 'package:aicove_flutter/src/features/auto_reply/data/background_message_reprocessor.dart';
+import 'package:aicove_flutter/src/features/chat/domain/conversation.dart';
+import 'package:aicove_flutter/src/features/chat/services/chat_send_service.dart';
+import 'package:aicove_flutter/src/features/chat/services/chat_tts_handler.dart';
+import 'package:aicove_flutter/src/features/chat/services/chat_types.dart';
+import 'package:aicove_flutter/src/features/plugins/domain/plugin.dart';
+import 'package:aicove_flutter/src/features/plugins/plugin_providers.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -33,6 +49,45 @@ class _Paths extends PathProviderPlatform {
   Future<String?> getApplicationSupportPath() async => path;
   @override
   Future<String?> getTemporaryPath() async => path;
+}
+
+class _MediaPreparation implements ChatTtsHandler {
+  _MediaPreparation(this.prepare);
+  final Future<List<model.Message>> Function(model.Message, List<PluginEvent>) prepare;
+
+  @override
+  Future<List<model.Message>> prepareBackgroundSnapshot({
+    required String convId,
+    required model.Message rawMessage,
+    required AssistantMessageBuildResult buildResult,
+    required String replyText,
+    required List<PluginEvent> pluginEvents,
+    required bool ttsEnabled,
+    bool fallbackFailedMedia = false,
+  }) => prepare(rawMessage, pluginEvents);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _CheckColdPlugins extends ChatSendService {
+  _CheckColdPlugins(this.ref) : super(ref);
+  final Ref ref;
+
+  @override
+  Future<ApiCallResult> processAssistantReplyWithPlugins({
+    required Conversation conv,
+    required String rawReplyText,
+  }) {
+    final manager = ref.read(pluginManagerProvider);
+    expect(manager.getPlugin('image')!.getConfig()['selectedProviderId'],
+        'saved-image-provider');
+    expect(ref.read(stickerPluginConfigProvider).systemPromptTemplate,
+        'Saved sticker instructions: {tags}');
+    expect(manager.getPlugin('tts')!.getConfig()['voiceFrequency'], 17);
+    expect(conv.enabledPlugins, ['image', 'sticker']);
+    return super.processAssistantReplyWithPlugins(conv: conv, rawReplyText: rawReplyText);
+  }
 }
 
 const _triggerKey = 'aicove.auto_triggers.v1';
@@ -166,6 +221,148 @@ void main() {
         'prompt': '问候一下',
         'characterName': '理',
       };
+
+  for (final timesOut in [false, true]) {
+    test('WorkManager notifies after media preparation (timeout: $timesOut)', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      const channel = MethodChannel('dexterous.com/flutter/local_notifications');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final notifications = <MethodCall>[];
+      final preparations = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'show') {
+          notifications.add(call);
+          preparations.add('notified');
+        }
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      const reply = '早安<image>月亮</image><emoji tag="开心"/><tts>抱抱</tts>';
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_triggerKey, jsonEncode([
+        {..._triggerJson(), 'cached_content': reply},
+      ]));
+      await prefs.setString('aicove.plugins.image.config',
+          jsonEncode({'selectedProviderId': 'saved-image-provider'}));
+      await prefs.setString('aicove.plugins.sticker.config',
+          jsonEncode({'systemPromptTemplate': 'Saved sticker instructions: {tags}'}));
+      await prefs.setString('aicove.plugins.tts.config', jsonEncode({'voiceFrequency': 17}));
+
+      await _withDb((database) => database.customStatement(
+        'UPDATE conversations SET enabled_plugins = ? WHERE id = ?',
+        [jsonEncode(['image', 'sticker']), _conv],
+      ));
+      final entered = Completer<void>();
+      late Future<void> requestScopeClosed;
+      final id = backgroundTriggerMessageId(_trigger);
+      final attemptKey = 'local.bg_reprocess.attempts.$id';
+      final picture = await File(p.join(root.path, 'generated.png'))
+          .writeAsBytes([1, 2, 3]);
+      final handler = _MediaPreparation((raw, events) async {
+        final placeholder = (await _messages()).single;
+        expect(placeholder.id, id);
+        expect(jsonDecode(placeholder.rawPayload!)['bg_reprocessed'], isNot(true));
+        expect(events.any((event) => event.type == 'image_generate'), true);
+        expect(events.any((event) => event.type == 'tts_convert'), false);
+        expect(notifications, isEmpty);
+        expect(prefs.getInt(attemptKey), 1);
+        requestScopeClosed = RequestControl.cancellation!.whenCancelled;
+        entered.complete();
+        if (timesOut) {
+          await requestScopeClosed;
+          RequestControl.cancellation!.throwIfCancelled();
+        }
+        preparations.add('prepared');
+        final sticker = events.singleWhere((event) => event.type == 'sticker_convert');
+        return [
+          model.Message.text(
+            id: '${raw.id}_text', role: 'assistant', content: '补齐后的摘要',
+            createdAt: raw.createdAt,
+          ),
+          for (final (index, block) in <MessageBlock>[
+            ImageBlock(messageId: raw.id, localPath: picture.path),
+            EmojiBlock(messageId: raw.id, emojiId: sticker.data['stickerId'] as String,
+                path: sticker.data['assetPath'] as String, matchedTag: '开心'),
+            AudioBlock(messageId: raw.id, url: 'https://example.invalid/audio',
+                text: '抱抱'),
+          ].indexed)
+            model.Message.fromBlocks(
+              id: '${raw.id}_media_$index',
+              role: 'assistant',
+              sourceMessageId: raw.id,
+              blocks: [block],
+              createdAt: raw.createdAt,
+            ),
+        ];
+      });
+      final running = runActiveReplyTaskForTest(
+        task(),
+        mediaTimeout: timesOut
+            ? const Duration(milliseconds: 500)
+            : const Duration(seconds: 10),
+        mediaOverrides: [
+          chatSendServiceProvider.overrideWith(_CheckColdPlugins.new),
+          chatTtsHandlerProvider.overrideWithValue(handler),
+        ],
+      );
+      await entered.future.timeout(const Duration(seconds: 5));
+      await running;
+      await requestScopeClosed.timeout(const Duration(seconds: 1));
+      final row = (await _messages()).single;
+      final payload = jsonDecode(row.rawPayload!) as Map<String, dynamic>;
+      expect(payload['bg_origin_device_id'], await MediaStore.localDeviceId);
+      expect(payload['bg_reprocessed'], timesOut ? isNull : isTrue);
+      expect(preparations, [if (!timesOut) 'prepared', 'notified']);
+      expect((notifications.single.arguments as Map)['body'], timesOut
+          ? buildBackgroundAssistantStoragePayload(reply).displayText
+          : '补齐后的摘要');
+      expect(await _status(), 'fired');
+      expect(await _unread(), 1);
+      expect(row.content, reply);
+      if (!timesOut) {
+        final blocks = const ChatFrontendMessageProjectionService()
+            .projectMessage(model.Message(
+              id: row.id, role: 'assistant', content: row.content,
+              createdAt: DateTime.fromMillisecondsSinceEpoch(row.createdAt),
+              rawPayload: payload,
+            ))
+            .expand((m) => m.blocks ?? <MessageBlock>[]);
+        expect(blocks.map((b) => b.type), containsAll([
+          BlockType.image, BlockType.emoji, BlockType.audio,
+        ]));
+        expect(blocks.any((b) => b.status == BlockStatus.pending), isFalse);
+      } else {
+        await _withDb((database) async {
+          await database.customStatement(
+            'UPDATE auto_reply_trigger_claims SET completed_at = ? WHERE trigger_id = ?',
+            [DateTime.now().subtract(const Duration(minutes: 11)).millisecondsSinceEpoch,
+             _trigger],
+          );
+          final foreground = ProviderContainer(overrides: [
+            databaseProvider.overrideWithValue(database),
+            chatTtsHandlerProvider.overrideWithValue(_MediaPreparation(
+              (raw, _) async => [model.Message.text(
+                id: '${raw.id}_fallback', role: 'assistant',
+                content: '前台已补齐', createdAt: raw.createdAt,
+              )],
+            )),
+          ]);
+          try {
+            await foreground.read(backgroundMessageReprocessorProvider)
+                .reprocessRecentBackgroundMessages();
+            final fixed = await foreground.read(messageRepositoryProvider).getById(id);
+            expect(jsonDecode(fixed!.rawPayload!)['bg_reprocessed'], true);
+            expect(fixed.createdAt, row.createdAt);
+            expect(prefs.getInt(attemptKey), 2);
+          } finally {
+            foreground.dispose();
+          }
+        });
+      }
+    });
+  }
 
   test('background delivery retains the earliest active automatic plan', () async {
     final prefs = await SharedPreferences.getInstance();

@@ -7,6 +7,7 @@ library;
 import '../../settings/settings_models.dart';
 import 'tts_config.dart';
 import 'tts_provider_context.dart';
+import 'tts_request_format.dart';
 import 'tts_service.dart';
 import 'tts_voice_catalog_service.dart';
 
@@ -39,10 +40,15 @@ class TtsModelProbe {
       providerId: provider.id,
       modelId: modelId,
     );
-    final remoteVoiceId = voice
+    final boundVoiceId = voice
         ?.resolveBinding(providerId: provider.id, modelId: modelId)
         ?.remoteVoiceId
         .trim();
+    // Fish 没有音色目录，必须带 reference_id；拿不到时用出厂内置的纳西妲音色。
+    final fallback = boundVoiceId?.isNotEmpty == true
+        ? null
+        : _fallbackVoice(resolved.requestFormat);
+    final remoteVoiceId = fallback?.synthesis?.voiceId ?? boundVoiceId;
     final service = TtsService(
       config: TtsConfig(
         selectedProviderId: provider.id,
@@ -62,7 +68,15 @@ class TtsModelProbe {
     if (!result.success || result.audioUrl.isEmpty) {
       throw TtsException(result.error ?? '未返回音频');
     }
-    return voice == null ? '语音合成成功' : '语音合成成功（音色：${voice.name}）';
+    final voiceName = (fallback ?? voice)?.name;
+    return voiceName == null ? '语音合成成功' : '语音合成成功（音色：$voiceName）';
+  }
+
+  static VoicePreset? _fallbackVoice(String requestFormat) {
+    if (TtsRequestFormat.fromRaw(requestFormat) != TtsRequestFormat.fishAudio) {
+      return null;
+    }
+    return VoicePreset.defaultPreset;
   }
 
   /// 目录拿不到时返回 null，让合成走各家适配器的默认音色。

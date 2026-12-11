@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:drift/drift.dart' show Value;
@@ -10,6 +11,7 @@ import 'package:aicove_flutter/src/core/database/database.dart';
 import 'package:aicove_flutter/src/core/database/repositories/repositories.dart';
 import 'package:aicove_flutter/src/core/database/converters/database_converters.dart';
 import 'package:aicove_flutter/src/core/models/message_block.dart' as domain;
+import 'package:aicove_flutter/src/core/utils/data_image.dart';
 import 'package:aicove_flutter/src/features/chat/services/chat_frontend_message_projection_service.dart';
 import 'package:aicove_flutter/src/features/backup/data/conversation_importer.dart';
 import 'package:aicove_flutter/src/features/backup/data/transfer_safety.dart';
@@ -1278,5 +1280,149 @@ void main() {
     expect(result.messagesImported, 1);
     expect((await importedFiles()).single.path,
         contains('/imported_files/import_'));
+  });
+
+  test('inline data:image avatar, character image and wallpaper survive export and import round trips',
+      () async {
+    final dataUrl = buildDataImage(
+      Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+      fileName: 'wallpaper.png',
+    );
+    await db.into(db.conversations).insert(ConversationsCompanion.insert(
+        id: 'a',
+        title: 'A',
+        displayName: 'A',
+        avatarUrl: Value(dataUrl),
+        characterImage: Value(dataUrl),
+        chatBackgroundImage: Value(dataUrl),
+        createdAt: 1,
+        updatedAt: 1));
+    await db.into(db.messages).insert(MessagesCompanion.insert(
+        id: 'local',
+        conversationId: 'a',
+        role: 'user',
+        content: 'hello',
+        createdAt: 2));
+
+    final exported = await exporter.exportConversations(
+      conversationIds: ['a'],
+      options: const ExportOptions(scopes: supported),
+    );
+    final backupFile = File(exported.filePath);
+
+    // 清空原库后全量导入（新库）
+    await db.delete(db.messageBlocks).go();
+    await db.delete(db.messages).go();
+    await db.delete(db.conversations).go();
+    await restore(backupFile);
+    var conv = (await ConversationRepository(db).getById('a'))!;
+    expect(conv.avatarUrl, dataUrl);
+    expect(conv.characterImage, dataUrl);
+    expect(conv.chatBackgroundImage, dataUrl);
+
+    // 分别覆盖 createNew、replace、merge 三种冲突策略
+    final copyResult = await restore(
+      backupFile,
+      resolution: ImportConflictResolution.createNew,
+    );
+    final copyId = copyResult.conversationIds.single;
+    final copyConv = (await ConversationRepository(db).getById(copyId))!;
+    expect(copyConv.avatarUrl, dataUrl);
+    expect(copyConv.characterImage, dataUrl);
+    expect(copyConv.chatBackgroundImage, dataUrl);
+
+    await restore(backupFile, resolution: ImportConflictResolution.replace);
+    conv = (await ConversationRepository(db).getById('a'))!;
+    expect(conv.chatBackgroundImage, dataUrl);
+
+    await restore(backupFile, resolution: ImportConflictResolution.merge);
+    conv = (await ConversationRepository(db).getById('a'))!;
+    expect(conv.chatBackgroundImage, dataUrl);
+  });
+
+  test('legacy bundles with inline or empty chat_background_image_file import while unsafe data URIs remain rejected',
+      () async {
+    final dataUrl = buildDataImage(
+      Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+      mimeType: 'image/png',
+    );
+    final inlineBundle = await bundle(
+      card: {'id': 'a', 'display_name': 'A', 'chat_background_image_file': dataUrl},
+    );
+    expect((await importer.preview(inlineBundle)).conversations.single.id, 'a');
+    await restore(inlineBundle);
+    expect((await ConversationRepository(db).getById('a'))!.chatBackgroundImage, dataUrl);
+
+    await db.delete(db.messages).go();
+    await db.delete(db.conversations).go();
+    final emptyBundle = await bundle(
+      card: {'id': 'a', 'display_name': 'A', 'chat_background_image_file': '', 'avatar_file': ''},
+    );
+    expect((await importer.preview(emptyBundle)).conversations.single.avatarPath, isNull);
+    await restore(emptyBundle);
+    final restoredEmpty = (await ConversationRepository(db).getById('a'))!;
+    expect(restoredEmpty.chatBackgroundImage, isNull);
+    expect(restoredEmpty.avatarUrl, isNull);
+
+    await db.delete(db.messages).go();
+    await db.delete(db.conversations).go();
+    for (final bad in [
+      'data:image/png;base64,../../secret',
+      'data:text/plain;base64,YWJj',
+    ]) {
+      final badBundle = await bundle(
+        card: {'id': 'a', 'display_name': 'A', 'chat_background_image_file': bad},
+      );
+      await expectLater(restore(badBundle), throwsA(anything));
+      expect(await db.select(db.conversations).get(), isEmpty);
+    }
+  });
+
+  test('attachments with trailing dots, spaces or colons in extension export and re-import safely',
+      () async {
+    await seed();
+    final sourceDir = await directory('unsafe_names');
+    final names = <String>[
+      'trailing.',
+      'space.png ',
+      if (!Platform.isWindows) 'colon.v1:2',
+    ];
+    for (var i = 0; i < names.length; i++) {
+      final file = File(p.join(sourceDir.path, names[i]));
+      await file.writeAsBytes(utf8.encode('payload-$i'));
+      final blockData = domain.FileBlock(
+        id: 'blk-$i',
+        messageId: 'local',
+        fileName: names[i],
+        fileSize: 9,
+        mimeType: 'application/octet-stream',
+        filePath: file.path,
+      ).toJson();
+      await db.into(db.messageBlocks).insert(MessageBlocksCompanion.insert(
+          id: 'blk-$i',
+          messageId: 'local',
+          type: 'file',
+          data: jsonEncode(blockData),
+          createdAt: 2));
+    }
+
+    final exported = await exporter.exportConversations(
+      conversationIds: ['a'],
+      options: const ExportOptions(scopes: supported),
+    );
+    final backupFile = File(exported.filePath);
+    final preview = await importer.preview(backupFile);
+    expect(preview.conversations.single.messageCount, 1);
+
+    await db.delete(db.messageBlocks).go();
+    await db.delete(db.messages).go();
+    await db.delete(db.conversations).go();
+    await restore(backupFile);
+    final blocks = await readableBlocks('local');
+    expect(blocks, hasLength(names.length));
+    for (var i = 0; i < names.length; i++) {
+      final fileBlock = blocks[i] as domain.FileBlock;
+      expect(await File(fileBlock.filePath).readAsString(), 'payload-$i');
+    }
   });
 }

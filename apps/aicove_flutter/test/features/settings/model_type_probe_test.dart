@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:aicove_flutter/src/core/utils/message_formatter.dart';
 import 'package:aicove_flutter/src/features/observability/usage/model_pricing_catalog.dart';
+import 'package:aicove_flutter/src/features/plugins/tts/tts_config.dart';
 import 'package:aicove_flutter/src/features/plugins/tts/tts_model_probe.dart';
 import 'package:aicove_flutter/src/features/settings/settings_models.dart';
 import 'package:aicove_flutter/src/features/settings/ui_models_api.dart';
@@ -237,5 +238,41 @@ void main() {
     final body = jsonDecode(speech.body) as Map<String, dynamic>;
     expect(body['model'], 'tts-1');
     expect(body['input'], TtsModelProbe.probeText);
+  });
+
+  test('fish audio model test falls back to the built-in voice', () async {
+    const provider = ProviderAuth(
+      id: 'my_fish',
+      apiKeys: ['fk-test'],
+      apiBaseUrl: 'https://api.fish.audio/v1',
+      models: ['s2.1-pro-free'],
+      visibleModels: ['s2.1-pro-free'],
+      capabilities: ['tts'],
+      customConfig: {'requestFormat': 'fish_audio'},
+    );
+    final requests = <http.Request>[];
+    final result = await http.runWithClient(
+      () => TtsModelProbe.run(
+        settings: _settingsWith(provider),
+        provider: provider,
+        apiKey: 'fk-test',
+        modelId: 's2.1-pro-free',
+      ),
+      () => MockClient((req) async {
+        requests.add(req);
+        return http.Response.bytes(
+          List<int>.filled(64, 1),
+          200,
+          headers: {'content-type': 'audio/mpeg'},
+        );
+      }),
+    );
+
+    expect(result, contains('纳西妲'));
+    final tts = requests.singleWhere((r) => r.url.path == '/v1/tts');
+    expect(tts.headers['model'], 's2.1-pro-free');
+    final body = jsonDecode(tts.body) as Map<String, dynamic>;
+    expect(body['reference_id'], VoicePreset.defaultPreset.synthesis!.voiceId);
+    expect(body['text'], TtsModelProbe.probeText);
   });
 }

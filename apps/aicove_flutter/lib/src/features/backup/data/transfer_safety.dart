@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../../core/utils/data_image.dart';
 import '../models/export_format.dart';
 
 /// v1 中真正实现的内容。不能用 manifest 宣称不存在的记忆/供应商备份。
@@ -104,6 +105,26 @@ Map<String, dynamic> filterTransferConversation(
       ])
         if (source.containsKey(key)) key: source[key],
     };
+
+final _portableDataImagePattern = RegExp(
+  r'^data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+$',
+);
+
+/// 校验内联图片 Data URI（仅放行合法的 base64 图片，拒绝其它协议或路径字符）。
+bool isPortableDataImage(String? value) {
+  if (value == null) return false;
+  final trimmed = value.trim();
+  return _portableDataImagePattern.hasMatch(trimmed) && isDataImage(trimmed);
+}
+
+/// 归档条目扩展名只保留安全后缀，避免原文件名末尾点/空格/冒号触发路径拒收。
+String sanitizeArchiveExtension(String rawExtension) {
+  final trimmed = rawExtension.trim();
+  if (RegExp(r'^\.[a-zA-Z0-9]{1,16}$').hasMatch(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  return '';
+}
 
 /// ZIP 使用可移植相对路径；无论当前系统是什么，均拒绝 Windows 绝对路径。
 String safeArchivePath(Directory root, String relative) {

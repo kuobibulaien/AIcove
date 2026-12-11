@@ -1,5 +1,4 @@
 // ignore_for_file: avoid_print
-// 注意：此文件在后台 isolate 中运行，无法使用 AppLogger（依赖 Flutter framework）。
 // 这里的 print 语句仅用于后台调试，在 release 模式下不会输出。
 import '../../observability/token_usage_ledger.dart';
 import 'dart:async';
@@ -10,7 +9,7 @@ import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart' hide Message;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:workmanager/workmanager.dart';
 
@@ -29,6 +28,8 @@ import 'analyzer_scheduler.dart';
 import 'context_analyzer.dart';
 import 'auto_reply_trigger_controller.dart';
 import '../../../core/database/repositories/repositories.dart';
+import '../../chat/domain/message.dart' as model;
+import '../../chat/services/chat_history_store.dart';
 import '../../chat/services/chat_message_processor.dart';
 import '../../content_tags/domain/content_tag_scanner.dart';
 import '../../plugins/image/image_plugin.dart' show ImagePlugin;
@@ -38,6 +39,7 @@ import '../../chat/services/chat_types.dart';
 import '../../settings/app_settings.dart';
 import 'auto_reply_agent_helpers.dart';
 import 'auto_reply_claim_store.dart';
+import 'background_message_reprocessor.dart';
 import 'auto_reply_request_config.dart';
 import 'auto_reply_trigger.dart';
 import 'auto_reply_trigger_storage.dart';
@@ -54,7 +56,6 @@ const String _uiModelsStoreKey = 'aicove.ui_models.v1';
 const String _triggerStoreKey = 'aicove.auto_triggers.v1';
 final AutoReplyTriggerStorage _historyStorage = AutoReplyTriggerStorage();
 
-@visibleForTesting
 class BackgroundAssistantStoragePayload {
   const BackgroundAssistantStoragePayload({
     required this.rawText,
@@ -67,7 +68,6 @@ class BackgroundAssistantStoragePayload {
   final Map<String, dynamic> rawPayload;
 }
 
-@visibleForTesting
 BackgroundAssistantStoragePayload buildBackgroundAssistantStoragePayload(
   String reply, {
   String? reachOutKind,
@@ -570,6 +570,8 @@ Future<void> runActiveReplyTaskForTest(
   Future<void> Function()? beforeCallConfirm,
   Future<void> Function()? afterPersist,
   Future<String?> Function(String reminder)? generate,
+  List<Override> mediaOverrides = const [],
+  Duration mediaTimeout = backgroundMediaBudget,
 }) => runZoned(
   () => _runActiveReplyTask(data),
   zoneValues: {
@@ -577,6 +579,8 @@ Future<void> runActiveReplyTaskForTest(
     #beforeBackgroundCallConfirm: beforeCallConfirm,
     #afterBackgroundPersist: afterPersist,
     #backgroundGenerate: generate,
+    #backgroundMediaOverrides: mediaOverrides,
+    #backgroundMediaTimeout: mediaTimeout,
   },
 );
 
@@ -1000,15 +1004,16 @@ Future<void> _handleActiveReplyTask(Map<String, dynamic> data) async {
   }
 
   // 2. 将消息写入本地存储
-  final bool persisted;
+  final messageId = triggerId.isEmpty
+      ? 'bg_${DateTime.now().microsecondsSinceEpoch}'
+      : backgroundTriggerMessageId(triggerId);
+  final Message? persisted;
   try {
     persisted = await _saveMessageToStorage(
       convId,
       storagePayload,
       triggerId: triggerId,
-      messageId: triggerId.isEmpty
-          ? 'bg_${DateTime.now().millisecondsSinceEpoch}'
-          : backgroundTriggerMessageId(triggerId),
+      messageId: messageId,
     );
   } catch (_) {
     if (claimToken != null) {
@@ -1020,7 +1025,7 @@ Future<void> _handleActiveReplyTask(Map<String, dynamic> data) async {
     }
     rethrow;
   }
-  if (!persisted) {
+  if (persisted == null) {
     await _appendHistoryLog(
       event: 'task_failed_persist_message',
       message: '后台主动回复任务失败：消息未能写入本地会话',
@@ -1052,17 +1057,26 @@ Future<void> _handleActiveReplyTask(Map<String, dynamic> data) async {
       Zone.current[#afterBackgroundPersist] as Future<void> Function()?;
   await afterPersist?.call();
 
-  // 3. 尝试发送系统通知；通知失败不影响已写入的主动消息
+  // Capture eligibility before preparing media: a timeout can extend beyond
+  // the trigger's fire window, but the message was delivered within it.
   final mayNotify = await _isBackgroundDeliveryCurrent(
     await _taskDatabase(),
     conversationId: convId,
     triggerId: triggerId,
   );
+  var notificationText = storagePayload.displayText;
+  if (BackgroundMessageReprocessor.hasMediaTags(storagePayload.rawText)) {
+    notificationText =
+        await _enrichStoredBackgroundMessage(persisted) ?? notificationText;
+  }
+
+  // Notification failures never affect the committed message.
   try {
-    if (mayNotify) {
+    if (mayNotify &&
+        await _isBackgroundAnchorActive(convId, messageId)) {
       await _showNotification(
         characterName,
-        storagePayload.displayText,
+        notificationText,
         conversationId: convId,
         triggerId: triggerId,
       );
@@ -1094,9 +1108,62 @@ Future<void> _handleActiveReplyTask(Map<String, dynamic> data) async {
     metadata: {
       'usedCachedContent': usedCachedReply,
       'replyLength': storagePayload.rawText.length,
-      'displayLength': storagePayload.displayText.length,
+      'displayLength': notificationText.length,
     },
   );
+}
+
+Future<bool> _isBackgroundAnchorActive(
+  String conversationId,
+  String messageId,
+) async {
+  final database = await _taskDatabase();
+  final conversation = await ConversationRepository(database)
+      .getById(conversationId);
+  final row = await MessageRepository(database).getById(messageId);
+  return conversation != null &&
+      conversation.deletedAt == null &&
+      row != null &&
+      row.deletedAt == null &&
+      row.replacedBy == null;
+}
+
+/// Enrichment is best effort after the message has been delivered.
+Future<String?> _enrichStoredBackgroundMessage(Message row) async {
+  ProviderContainer? container;
+  try {
+    final db = await _taskDatabase();
+    container = ProviderContainer(overrides: [
+      databaseProvider.overrideWithValue(db),
+      ...?Zone.current[#backgroundMediaOverrides] as List<Override>?,
+    ]);
+    final complete = await container
+        .read(backgroundMessageReprocessorProvider)
+        .reprocessMessage(
+          row,
+          timeout: (Zone.current[#backgroundMediaTimeout] as Duration?) ??
+              backgroundMediaBudget,
+          skipClaimGuard: true,
+        );
+    if (!complete) return null;
+    final updated = await MessageRepository(db).getById(row.id);
+    if (updated?.rawPayload case final rawPayload?) {
+      final text = ChatMessageProjectionCodec.displayReplyText(
+        jsonDecode(rawPayload) as Map<String, dynamic>,
+      )?.trim();
+      if (text != null && text.isNotEmpty) {
+        return _resolveBackgroundDisplayText(
+          rawText: text,
+          processedText: chatMessageProcessor.stripPluginTags(text).trim(),
+        );
+      }
+    }
+  } catch (e) {
+    print('[Background] Media enrichment failed: ${e.runtimeType}');
+  } finally {
+    container?.dispose();
+  }
+  return null;
 }
 
 /// 无界面装配：在本 isolate 内建一个 ProviderContainer，经聊天装配入口
@@ -1589,74 +1656,38 @@ Future<void> _showNotification(
   );
 }
 
-/// 后台任务：将消息写入 SQLite 数据库
-/// 注意：后台 isolate 中无法使用 Riverpod，需要创建独立的数据库实例
-Future<bool> _saveMessageToStorage(
+/// 后台任务：将文字锚点、摘要和未读数写入同一个事务。
+Future<Message?> _saveMessageToStorage(
   String convId,
   BackgroundAssistantStoragePayload payload, {
   required String messageId,
   required String triggerId,
 }) async {
-  try {
-    final db = await _taskDatabase();
-    final convRepo = ConversationRepository(db);
-    final msgRepo = MessageRepository(db);
-
-    // 消息、会话摘要与未读数同一事务写入：有消息就一定有摘要和未读，
-    // 崩溃恢复只需看消息是否存在。
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final rawPayload = {
-      ...payload.rawPayload,
-      'bg_origin_device_id': await MediaStore.localDeviceId,
-    };
-    final beforePersist =
-        Zone.current[_beforeBackgroundPersistKey] as Future<void> Function()?;
-    await beforePersist?.call();
-    final persisted = await db.transaction(() async {
-      // Check after all asynchronous preparation, under the same transaction
-      // that commits the message. A synced delete must win over delivery.
-      final conv = await convRepo.getById(convId);
-      if (conv == null || conv.deletedAt != null) {
-        print('[Background] Conversation missing or deleted: $convId');
-        return false;
-      }
-      if (!await _isBackgroundDeliveryCurrent(
-        db,
-        conversationId: convId,
-        triggerId: triggerId,
-      )) {
-        return false;
-      }
-      final existing = await msgRepo.getById(messageId);
-      if (existing != null) {
-        return existing.conversationId == convId &&
-            existing.deletedAt == null &&
-            existing.replacedBy == null;
-      }
-      await msgRepo.insert(
-        MessagesCompanion(
-          id: Value(messageId),
-          conversationId: Value(convId),
-          role: const Value('assistant'),
-          content: Value(payload.rawText),
-          status: const Value('sent'),
-          createdAt: Value(now),
-          rawPayload: Value(jsonEncode(rawPayload)),
-        ),
-      );
-      await convRepo.updateSummary(convId, payload.displayText, now);
-      await convRepo.incrementUnread(convId);
-      return true;
-    });
-
-    if (persisted) {
-      print('[Background] Message saved to SQLite.');
-    }
-    return persisted;
-  } catch (e) {
-    print('[Background] SQLite Error: $e');
-    rethrow;
-  }
+  final db = await _taskDatabase();
+  final rawPayload = {
+    ...payload.rawPayload,
+    'bg_origin_device_id': await MediaStore.localDeviceId,
+  };
+  final beforePersist =
+      Zone.current[_beforeBackgroundPersistKey] as Future<void> Function()?;
+  await beforePersist?.call();
+  return ChatHistoryStore.saveBackgroundMessage(
+    database: db,
+    conversationId: convId,
+    message: model.Message(
+      id: messageId,
+      role: 'assistant',
+      content: payload.rawText,
+      createdAt: DateTime.now(),
+      rawPayload: rawPayload,
+    ),
+    summary: payload.displayText,
+    shouldCommit: () => _isBackgroundDeliveryCurrent(
+      db,
+      conversationId: convId,
+      triggerId: triggerId,
+    ),
+  );
 }
 
 Future<String?> _loadTriggerTitle(

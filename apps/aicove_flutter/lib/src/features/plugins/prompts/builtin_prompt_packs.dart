@@ -47,8 +47,8 @@ const kBuiltinPromptPacks = <PromptPack>[
   PromptPack(
     id: 'builtin.tts.fish_s2',
     pluginId: 'tts',
-    name: 'Fish Audio S2',
-    description: 'S2／S2.1：方括号自然语言标签，可叠用',
+    name: 'Fish Audio S2／S3',
+    description: 'S2／S2.1／S3：方括号自然语言标签，可叠用',
     match: [
       PromptMatchRule(formats: ['fish_audio']),
     ],
@@ -59,7 +59,7 @@ const kBuiltinPromptPacks = <PromptPack>[
         id: 'fish_s2.emotion',
         scope: PromptScopes.ttsChat,
         title: '情绪标签',
-        text: '''【Fish Audio (S2/S2.1) 语音控制】
+        text: '''【Fish Audio (S2/S2.1/S3) 语音控制】
 你可以在 <tts> 标签内使用方括号 `[描述]` 进行词级自然语言语音控制，标签会影响其后面的内容：
 
 1. 情绪标签（使用中括号）：

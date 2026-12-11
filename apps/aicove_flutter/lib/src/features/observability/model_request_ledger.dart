@@ -159,8 +159,9 @@ class ModelRunRecord {
   );
 }
 
-String sanitizeModelRunError(String error) {
-  var value = ModelRequestErrorReport.summarize(error);
+/// 抹掉报错文本里的密钥：Bearer 头、sk- 开头的 Key、URL 里的 key／token 参数。
+String redactSecretsInText(String text) {
+  var value = text;
   value = value.replaceAll(
     RegExp(r'Bearer\s+\S+', caseSensitive: false),
     'Bearer [redacted]',
@@ -176,6 +177,11 @@ String sanitizeModelRunError(String error) {
     ),
     (m) => '${m[1]}[redacted]',
   );
+  return value;
+}
+
+String sanitizeModelRunError(String error) {
+  final value = redactSecretsInText(ModelRequestErrorReport.summarize(error));
   final http = RegExp(r'^HTTP \d{3}').firstMatch(value);
   if (http != null) return http.group(0)!;
   for (final prefix in [

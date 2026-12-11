@@ -44,6 +44,13 @@ const kFishAudioProviderBackfillMigrationId =
 /// 内置 Fish Audio 渠道只保留免费模型、去掉 s2.1-pro 的迁移 id。
 const kFishAudioFreeOnlyMigrationId = 'builtin_fish_audio_free_only_20261014';
 
+/// 内置 Fish Audio 渠道补上 S3 Pro 免费版的迁移 id。
+const kFishAudioS3FreeMigrationId = 'builtin_fish_audio_s3_free_20261204';
+
+/// Fish Audio 当前免费模型；旧免费 id 由服务端路由到它，仍保留供旧音色预设使用。
+const kFishAudioFreeModelId = 's3-pro-free';
+const kFishAudioLegacyFreeModelId = 's2.1-pro-free';
+
 const _novelAiModelAliases = <String, String>{
   // Older local presets used this id, but NovelAI now expects "curated".
   'nai-diffusion-4-5-curated-preview': 'nai-diffusion-4-5-curated',
@@ -100,8 +107,8 @@ Map<String, dynamic> buildDefaultUiModelsStoreData() => <String, dynamic>{
       'apiKeys': <String>[],
       'apiBaseUrl': 'https://api.fish.audio/v1',
       'enabled': false,
-      'models': <String>['s2.1-pro-free'],
-      'visible_models': <String>['s2.1-pro-free'],
+      'models': <String>[kFishAudioFreeModelId, kFishAudioLegacyFreeModelId],
+      'visible_models': <String>[kFishAudioFreeModelId],
       'hidden_models': <String>[],
       'capabilities': <String>['tts'],
       'custom_config': <String, dynamic>{'requestFormat': 'fish_audio'},

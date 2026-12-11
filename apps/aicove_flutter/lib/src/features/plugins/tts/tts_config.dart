@@ -429,6 +429,8 @@ class VoicePreset {
     final isFishAudio =
         (normalizedProviderId?.toLowerCase().contains('fish') ?? false) ||
         modelId.toLowerCase().contains('s2.1') ||
+        modelId.toLowerCase() == 's3-pro' ||
+        modelId.toLowerCase() == 's3-pro-free' ||
         modelId.toLowerCase().contains('fish');
     if (isFishAudio) {
       return true;
@@ -728,7 +730,7 @@ class VoicePreset {
     isBuiltIn: true,
     synthesis: const VoiceSynthesisSettings(
       providerId: 'fish_audio',
-      modelId: 's2.1-pro-free',
+      modelId: 's3-pro-free',
       voiceId: _defaultFishAudioVoiceId,
     ),
   );

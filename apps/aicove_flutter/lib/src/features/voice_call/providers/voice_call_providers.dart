@@ -275,7 +275,7 @@ class VoiceCallFactory {
         referenceId: voiceId,
         model: service.model?.trim().isNotEmpty == true
             ? service.model!.trim()
-            : 's2.1-pro-free',
+            : 's3-pro-free',
       ),
       speechGuide: speechGuide.isEmpty ? null : speechGuide,
     );

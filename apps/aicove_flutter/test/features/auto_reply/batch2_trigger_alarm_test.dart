@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:aicove_flutter/src/core/database/database_provider.dart';
 import 'package:aicove_flutter/src/features/auto_reply/data/auto_reply_service.dart';
+import 'package:aicove_flutter/src/features/auto_reply/data/auto_reply_claim_store.dart';
 import 'package:aicove_flutter/src/features/auto_reply/data/auto_reply_trigger.dart';
 import 'package:aicove_flutter/src/features/auto_reply/data/auto_reply_trigger_controller.dart';
 import 'package:aicove_flutter/src/features/auto_reply/data/auto_reply_trigger_storage.dart';
@@ -11,6 +12,10 @@ import 'package:aicove_flutter/src/features/auto_reply/data/background_service.d
 import 'package:aicove_flutter/src/features/auto_reply/data/proactive_owner_device.dart';
 import 'package:aicove_flutter/src/features/auto_reply/data/proactive_reply_generator.dart';
 import 'package:aicove_flutter/src/features/chat/domain/conversation.dart';
+import 'package:aicove_flutter/src/features/chat/domain/message.dart';
+import 'package:aicove_flutter/src/features/chat/services/chat_tts_handler.dart';
+import 'package:aicove_flutter/src/features/chat/services/chat_types.dart';
+import 'package:aicove_flutter/src/features/plugins/domain/plugin.dart';
 import 'package:aicove_flutter/src/features/settings/app_settings.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -43,6 +48,25 @@ class _Generator extends ProactiveReplyGenerator {
   }) => run();
 }
 
+class _MediaPreparation implements ChatTtsHandler {
+  _MediaPreparation(this.prepare);
+  final Future<List<Message>> Function(Message) prepare;
+
+  @override
+  Future<List<Message>> prepareBackgroundSnapshot({
+    required String convId,
+    required Message rawMessage,
+    required AssistantMessageBuildResult buildResult,
+    required String replyText,
+    required List<PluginEvent> pluginEvents,
+    required bool ttsEnabled,
+    bool fallbackFailedMedia = false,
+  }) => prepare(rawMessage);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('com.example.aicove_flutter/keep_alive');
@@ -59,6 +83,8 @@ void main() {
   late Completer<void> generationEntered;
   late Completer<void> generationFinish;
   late int generations;
+  late String generatedReply;
+  Future<List<Message>> Function(Message)? prepareMedia;
   Future<void> Function(MethodCall call)? beforeAlarm;
 
   Future<void> waitFor(bool Function() condition) async {
@@ -87,6 +113,8 @@ void main() {
     pendingSlots = [];
     beforeAlarm = null;
     generations = 0;
+    generatedReply = '主动问候';
+    prepareMedia = null;
     generationEntered = Completer<void>();
     generationFinish = Completer<void>();
     messenger.setMockMethodCallHandler(workChannel, (_) async => null);
@@ -118,12 +146,15 @@ void main() {
         autoReplySettings: const AutoReplySettings(quietHoursEnabled: false),
       ),
       extraOverrides: [
+        chatTtsHandlerProvider.overrideWithValue(
+          _MediaPreparation((raw) => prepareMedia!(raw)),
+        ),
         proactiveReplyGeneratorProvider.overrideWith(
           (ref) => _Generator(ref, () async {
             generations++;
             if (!generationEntered.isCompleted) generationEntered.complete();
             await generationFinish.future;
-            return '主动问候 $generations';
+            return '$generatedReply $generations';
           }),
         ),
       ],
@@ -322,6 +353,18 @@ void main() {
   test(
     'native-only mode survives build and awaits slots without local polling',
     () async {
+      generatedReply = '主动问候<tts>抱抱</tts>';
+      final mediaEntered = Completer<Message>();
+      final mediaFinished = Completer<void>();
+      addTearDown(() { if (!mediaFinished.isCompleted) mediaFinished.complete(); });
+      prepareMedia = (raw) async {
+        mediaEntered.complete(raw);
+        await mediaFinished.future;
+        return [Message.text(
+          id: '${raw.id}_text', role: 'assistant', content: '补齐完成',
+          createdAt: raw.createdAt,
+        )];
+      };
       final headless = ProviderContainer(
         parent: fixture.container,
         overrides: [
@@ -383,12 +426,37 @@ void main() {
         isEmpty,
       );
       generationFinish.complete();
+      final preparing = await mediaEntered.future.timeout(const Duration(seconds: 10));
+      expect(finished, false);
+      final anchor = backgroundTriggerMessageId(trigger.id);
+      expect(preparing.id, anchor);
+      final claim = await AutoReplyClaimStore(fixture.database).stateOf(trigger.id)
+          as AutoReplyClaimDelivered;
+      expect(claim.messageId, anchor);
+      expect((await fixture.container.read(messageRepositoryProvider).getById(anchor))!
+          .rawPayload, isNot(contains('"bg_reprocessed":true')));
+      mediaFinished.complete();
       await run.timeout(const Duration(seconds: 10));
+      expect((await fixture.container.read(messageRepositoryProvider).getById(anchor))!
+          .rawPayload, contains('"bg_reprocessed":true'));
       expect(pendingSlots, isEmpty);
       expect(
         headlessController.findTriggerById(trigger.id)!.status,
         AutoReplyTriggerStatus.fired,
       );
+
+      // Simulate losing the trigger-state write after its anchor was delivered.
+      await AutoReplyTriggerStorage().saveTriggers([trigger]);
+      await fixture.database.customStatement(
+        'UPDATE auto_reply_trigger_claims SET completed_at = ? WHERE trigger_id = ?',
+        [DateTime.now().subtract(const Duration(minutes: 11)).millisecondsSinceEpoch,
+         trigger.id],
+      );
+      await headlessController.pollDueTriggersForAlarm();
+      expect(headlessController.findTriggerById(trigger.id)!.status,
+          AutoReplyTriggerStatus.fired);
+      expect(generations, 1);
+      expect(await fixture.database.select(fixture.database.messages).get(), hasLength(1));
       await subscription.cancel();
     },
   );

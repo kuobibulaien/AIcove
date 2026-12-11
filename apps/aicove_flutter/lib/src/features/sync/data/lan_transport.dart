@@ -27,6 +27,21 @@ bool lanAddress(String host, {bool loopback = false}) {
       (b[0] == 169 && b[1] == 254);
 }
 
+List<LanEndpoint> prioritizeLanEndpoints(Iterable<LanEndpoint> endpoints) {
+  final preferred = <LanEndpoint>[];
+  final linkLocal = <LanEndpoint>[];
+  final seen = <String>{};
+  for (final endpoint in endpoints) {
+    if (!seen.add('${endpoint.host}:${endpoint.port}')) continue;
+    if (endpoint.host.startsWith('169.254.')) {
+      linkLocal.add(endpoint);
+    } else {
+      preferred.add(endpoint);
+    }
+  }
+  return [...preferred, ...linkLocal];
+}
+
 class LanEndpoint {
   const LanEndpoint(this.host, this.port);
   final String host;
@@ -194,9 +209,12 @@ class LanInvitation {
   }
 }
 
-Future<Map<String, dynamic>> _readJson(Stream<List<int>> stream) async {
+Future<Map<String, dynamic>> _readJson(
+  Stream<List<int>> stream, {
+  Duration chunkTimeout = const Duration(seconds: 30),
+}) async {
   final buffer = BytesBuilder(copy: false);
-  await for (final chunk in stream.timeout(const Duration(seconds: 12))) {
+  await for (final chunk in stream.timeout(chunkTimeout)) {
     if (buffer.length + chunk.length > lanRequestLimit) {
       throw const LanSyncFailure('同步请求过大');
     }
@@ -223,6 +241,9 @@ class LanTransport {
     this.preferredPort = lanPreferredPort,
     this.recentChanges = false,
     this.onPeerAvailable,
+    this.statusRpcTimeout = const Duration(seconds: 15),
+    this.dataRpcTimeout = const Duration(seconds: 90),
+    this.streamChunkTimeout = const Duration(seconds: 30),
   });
   final String deviceId;
   final LanPeerStore store;
@@ -232,6 +253,9 @@ class LanTransport {
   final bool loopback;
   final int preferredPort;
   final bool recentChanges;
+  final Duration statusRpcTimeout;
+  final Duration dataRpcTimeout;
+  final Duration streamChunkTimeout;
   HttpServer? _server;
   HttpClient? _client;
   LanInvitation? invitation;
@@ -299,14 +323,14 @@ class LanTransport {
   Future<List<LanEndpoint>> addresses() async {
     if (port == 0) throw const LanSyncFailure('请先开启局域网同步');
     if (loopback) return [LanEndpoint('127.0.0.1', port)];
-    return [
+    return prioritizeLanEndpoints([
       for (final nic in await NetworkInterface.list(
         type: InternetAddressType.IPv4,
         includeLinkLocal: true,
       ))
         for (final ip in nic.addresses)
           if (lanAddress(ip.address)) LanEndpoint(ip.address, port),
-    ].take(8).toList();
+    ]).take(8).toList();
   }
 
   Future<String> invite(String name) async {
@@ -516,16 +540,10 @@ class LanTransport {
     final client = _client;
     if (client == null) throw const LanSyncFailure('局域网同步已暂停');
     final generation = _generation;
-    final id = const Uuid().v4();
-    final envelope = await LanCrypto.seal(
-      secret ?? peer.key,
-      body,
-      from: deviceId,
-      to: peer.id,
-      requestId: id,
-    );
-    final bytes = utf8.encode(jsonEncode(envelope));
-    if (bytes.length > lanRequestLimit) throw const LanSyncFailure('同步请求过大');
+    final rpcTimeout =
+        (path == 'rpc' && body['method'] != 'status')
+            ? dataRpcTimeout
+            : statusRpcTimeout;
     final offered = List<LanEndpoint>.of(peer.endpoints);
     final verified = peer._verifiedEndpoint;
     bool preferred(LanEndpoint endpoint) =>
@@ -537,52 +555,76 @@ class LanTransport {
       ...offered.where((endpoint) => !preferred(endpoint)),
     ]) {
       if (!lanAddress(endpoint.host, loopback: loopback)) continue;
-      try {
-        if (generation != _generation) throw const LanSyncFailure('局域网同步已暂停');
-        final request = await client
-            .postUrl(endpoint.uri(path))
-            .timeout(const Duration(seconds: 6));
-        request.followRedirects = false;
-        // A restarted peer reuses the fixed port; a pooled socket would be dead.
-        request.persistentConnection = false;
-        request.headers.contentType = ContentType.json;
-        request.contentLength = bytes.length;
-        request.add(bytes);
-        final response = await request.close().timeout(
-          const Duration(seconds: 15),
-        );
-        if (response.statusCode != 200) {
-          await response.drain<void>().timeout(const Duration(seconds: 3));
-          if (response.statusCode == HttpStatus.tooManyRequests) {
-            throw const LanSyncFailure('另一端正在处理大量同步请求，稍后自动重试');
+      for (var attempt = 0; attempt < 3; attempt++) {
+        try {
+          if (generation != _generation) {
+            throw const LanSyncFailure('局域网同步已暂停');
           }
-          throw const LanSyncFailure('另一端拒绝连接，请核对是否已确认或已取消配对');
+          // 每次切换地址或 429 重试都签发新 request_id，避免命中对端防重放被误拒为 403。
+          final id = const Uuid().v4();
+          final envelope = await LanCrypto.seal(
+            secret ?? peer.key,
+            body,
+            from: deviceId,
+            to: peer.id,
+            requestId: id,
+          );
+          final bytes = utf8.encode(jsonEncode(envelope));
+          if (bytes.length > lanRequestLimit) {
+            throw const LanSyncFailure('同步请求过大');
+          }
+          final request = await client
+              .postUrl(endpoint.uri(path))
+              .timeout(const Duration(seconds: 6));
+          request.followRedirects = false;
+          // A restarted peer reuses the fixed port; a pooled socket would be dead.
+          request.persistentConnection = false;
+          request.headers.contentType = ContentType.json;
+          request.contentLength = bytes.length;
+          request.add(bytes);
+          final response = await request.close().timeout(rpcTimeout);
+          if (response.statusCode != 200) {
+            await response.drain<void>().timeout(const Duration(seconds: 3));
+            if (response.statusCode == HttpStatus.tooManyRequests) {
+              if (attempt < 2) {
+                await Future<void>.delayed(
+                  Duration(milliseconds: attempt == 0 ? 250 : 750),
+                );
+                continue;
+              }
+              throw const LanSyncFailure('另一端正在处理大量同步请求，稍后自动重试');
+            }
+            throw const LanSyncFailure('另一端拒绝连接，请核对是否已确认或已取消配对');
+          }
+          final result = await LanCrypto.open(
+            secret ?? peer.key,
+            await _readJson(
+              response,
+              chunkTimeout: streamChunkTimeout,
+            ).timeout(rpcTimeout),
+            from: peer.id,
+            to: deviceId,
+            requestId: id,
+            response: true,
+          );
+          if (generation != _generation ||
+              (!transient && store.peers[peer.id] != peer)) {
+            throw const LanSyncFailure('局域网连接已停止');
+          }
+          peer._verifiedEndpoint = endpoint;
+          if (result['error'] is String) {
+            throw LanSyncFailure(result['error'] as String);
+          }
+          peer.online = true;
+          peer.error = null;
+          return result;
+        } on LanSyncFailure {
+          rethrow;
+        } on IOException {
+          break; /* Try another local interface. */
+        } on TimeoutException {
+          break; /* Try another local interface. */
         }
-        final result = await LanCrypto.open(
-          secret ?? peer.key,
-          await _readJson(response).timeout(const Duration(seconds: 15)),
-          from: peer.id,
-          to: deviceId,
-          requestId: id,
-          response: true,
-        );
-        if (generation != _generation ||
-            (!transient && store.peers[peer.id] != peer)) {
-          throw const LanSyncFailure('局域网连接已停止');
-        }
-        peer._verifiedEndpoint = endpoint;
-        if (result['error'] is String) {
-          throw LanSyncFailure(result['error'] as String);
-        }
-        peer.online = true;
-        peer.error = null;
-        return result;
-      } on LanSyncFailure {
-        rethrow;
-      } on IOException {
-        /* Try another local interface. */
-      } on TimeoutException {
-        /* Try another local interface. */
       }
     }
     peer.online = false;
@@ -602,7 +644,7 @@ class LanTransport {
           )) {
         throw const LanSyncFailure('连接不可用');
       }
-      if (_active > 4 || _replay.atCapacity) {
+      if (_active > 8 || _replay.atCapacity) {
         request.response.statusCode = HttpStatus.tooManyRequests;
         request.response.headers.set(HttpHeaders.retryAfterHeader, '1');
         return;
@@ -627,7 +669,8 @@ class LanTransport {
       }
       final envelope = await _readJson(
         request,
-      ).timeout(const Duration(seconds: 12));
+        chunkTimeout: streamChunkTimeout,
+      ).timeout(streamChunkTimeout);
       from = envelope['from'] as String;
       id = envelope['request_id'] as String;
       if (from.isEmpty ||

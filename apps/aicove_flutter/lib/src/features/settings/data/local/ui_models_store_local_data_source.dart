@@ -574,6 +574,43 @@ class UiModelsStoreLocalDataSource {
     for (final provider in providers) {
       if (provider is! Map) continue;
       final id = provider['id'] as String?;
+    if (!appliedMigrations.contains(kFishAudioS3FreeMigrationId)) {
+      for (final provider in providers) {
+        if (provider is! Map ||
+            provider['id']?.toString().trim() != 'fish_audio') {
+          continue;
+        }
+        List<String> listOf(String field) {
+          final list = provider[field];
+          return [
+            if (list is List)
+              for (final m in list) m.toString().trim(),
+          ];
+        }
+
+        final models = listOf('models');
+        final visible = listOf('visible_models');
+        final hadLegacy =
+            models.contains(kFishAudioLegacyFreeModelId) ||
+            visible.contains(kFishAudioLegacyFreeModelId);
+        if (!hadLegacy || models.contains(kFishAudioFreeModelId)) continue;
+        // 旧 id 留在 models 里，引用它的音色预设照常可用；
+        // 可见列表里只把旧免费模型原位换成新的，不动其它排序和隐藏。
+        provider['models'] = <String>[
+          kFishAudioFreeModelId,
+          ...models,
+          if (!models.contains(kFishAudioLegacyFreeModelId))
+            kFishAudioLegacyFreeModelId,
+        ];
+        provider['visible_models'] = <String>[
+          for (final m in visible)
+            m == kFishAudioLegacyFreeModelId ? kFishAudioFreeModelId : m,
+        ];
+      }
+      appliedMigrations.add(kFishAudioS3FreeMigrationId);
+      data['applied_migrations'] = appliedMigrations;
+    }
+
       if (id == null) continue;
 
       final existingKeys = provider['apiKeys'];

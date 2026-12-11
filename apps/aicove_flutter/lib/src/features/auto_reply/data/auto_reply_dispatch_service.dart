@@ -3,6 +3,7 @@ import 'package:drift/drift.dart' show BooleanExpressionOperators, OrderingTerm;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/app_logger.dart';
+import '../../../core/media/media_store.dart';
 import '../../../core/services/android_keep_alive_manager.dart';
 import '../../../core/database/database_provider.dart';
 import '../../../core/database/converters/database_converters.dart';
@@ -10,16 +11,17 @@ import '../../../core/sync/cloud_local_write.dart';
 import '../../chat/conversation_providers.dart';
 import '../../chat/domain/conversation.dart';
 import '../../chat/services/chat_history_store.dart';
-import '../../chat/services/chat_send_service.dart';
-import '../../chat/services/chat_tts_handler.dart';
+import '../../chat/domain/message.dart';
 import '../../settings/app_settings.dart';
-import '../../chat/services/chat_types.dart' show AssistantMessageBuildResult;
 import '../../plugins/prompts/plugin_prompts.dart';
 import 'context_analyzer.dart';
 import 'auto_reply_agent_helpers.dart';
 import 'auto_reply_claim_store.dart';
 import 'auto_reply_trigger.dart';
 import 'auto_reply_trigger_storage.dart';
+import 'background_message_reprocessor.dart';
+import 'background_service.dart'
+    show backgroundTriggerMessageId, buildBackgroundAssistantStoragePayload;
 import 'incoming_call.dart';
 import 'proactive_call.dart';
 import 'proactive_call_ledger.dart';
@@ -72,9 +74,6 @@ class AutoReplyDispatchService {
 
   final Ref _ref;
   final AutoReplyTriggerStorage _historyStorage = AutoReplyTriggerStorage();
-
-  ChatSendService get _chatSendService => _ref.read(chatSendServiceProvider);
-  ChatTtsHandler get _chatTtsHandler => _ref.read(chatTtsHandlerProvider);
 
   Future<void> _appendHistoryLog({
     required String event,
@@ -244,38 +243,20 @@ class AutoReplyDispatchService {
       }
 
       String? invalidReason;
-      String? rawId;
-      var anchorCommitted = false;
-      // 暂停／删除触发器与原文发布共用 cloudLocalWrite，所以触发器只需在首次
-      // 持锁写入时确认一次；之后只复查会话与已落库锚点，不再反复读偏好存储。
-      var triggerConfirmed = claimToken == null;
+      final now = DateTime.now();
+      final rawId = claimToken == null
+          ? 'bg_test_${now.microsecondsSinceEpoch}'
+          : backgroundTriggerMessageId(trigger.id);
       Future<bool> shouldCommit() async {
         invalidReason = await _conversationInvalidReason(
           targetConversationId,
           trigger: trigger,
         );
-        if (invalidReason == null && rawId != null) {
-          // The guard also runs before the first write. A tombstone counts as
-          // committed even if clearing happened before this callback saw it.
-          anchorCommitted =
-              anchorCommitted ||
-              await _ref.read(messageRepositoryProvider).getById(rawId) != null;
-          if (anchorCommitted &&
-              !await _ref
-                  .read(chatHistoryStoreProvider)
-                  .isRawMessageActive(
-                    conversationId: targetConversationId,
-                    messageId: rawId,
-                  )) {
-            invalidReason = 'delivery_anchor_no_longer_active';
-          }
-        }
-        if (invalidReason == null && !triggerConfirmed) {
+        if (invalidReason == null && claimToken != null) {
           invalidReason = await _triggerInvalidReason(
             trigger: trigger,
             conversationId: targetConversationId,
           );
-          triggerConfirmed = invalidReason == null && cloudLocalWriteHeld;
         }
         return invalidReason == null;
       }
@@ -294,7 +275,11 @@ class AutoReplyDispatchService {
       }
       if ((claimToken != null && handedOff) ||
           (deliveryToken != null &&
-              !await claims.beginDelivery(trigger.id, deliveryToken))) {
+              !await claims.beginDelivery(
+                trigger.id,
+                deliveryToken,
+                messageId: rawId,
+              ))) {
         await _appendHistoryLog(
           event: 'dispatch_superseded',
           message: '主动回复已放弃：生成期间执行权被另一方或另一台设备接管',
@@ -304,58 +289,55 @@ class AutoReplyDispatchService {
         );
         return const AutoReplyDispatchResult.superseded();
       }
-      // Claim before plugin side effects. A crash or failure from this point
-      // is at-most-once delivery even if no message has been written yet.
       deliveryStarted = true;
-      if (!await shouldCommit()) {
-        return AutoReplyDispatchResult.skipped(invalidReason!);
-      }
-      final apiResult = await _chatSendService.processAssistantReplyWithPlugins(
-        conv: conversation,
-        rawReplyText: normalizedReply,
-      );
-      var buildResult = _chatSendService.buildAssistantMessages(
-        apiResult: apiResult,
-        settings: settings,
-      );
-      if (buildResult.rawMessage case final raw?) {
-        buildResult = AssistantMessageBuildResult(
-          rawMessage: raw.copyWith(
-            rawPayload: {
-              ...?raw.rawPayload,
-              'proactive': true,
-              if (trigger.reachOutKind case final kind?) 'proactiveKind': kind,
-            },
-          ),
-          messages: buildResult.messages,
-          lastMessageText: buildResult.lastMessageText,
-        );
-      }
-      rawId =
-          buildResult.rawMessage?.id ?? buildResult.messages.firstOrNull?.id;
-      if (claimToken != null && rawId != null) {
+      if (claimToken != null && deliveryToken == null) {
+        // A call already claimed delivery before falling back to a message.
         await claims.attachDeliveryMessage(trigger.id, claimToken, rawId);
       }
-      if (!await shouldCommit()) {
-        return AutoReplyDispatchResult.skipped(invalidReason!);
-      }
-      await _chatTtsHandler.deliverSegmentedMessages(
-        convId: targetConversationId,
-        userMsgId: '',
-        buildResult: buildResult,
-        replyText: apiResult.rawReplyText,
-        pluginEvents: apiResult.pluginEvents,
-        ttsEnabled: settings.ttsEnabled,
-        shouldCommit: shouldCommit,
+      final payload = buildBackgroundAssistantStoragePayload(
+        normalizedReply,
+        reachOutKind: trigger.reachOutKind,
       );
-      if (invalidReason != null) {
-        return AutoReplyDispatchResult.skipped(invalidReason!);
+      final origin = await MediaStore.localDeviceId;
+      final row = await cloudLocalWrite(
+        () => ChatHistoryStore.saveBackgroundMessage(
+          database: _ref.read(databaseProvider),
+          conversationId: targetConversationId,
+          message: Message(
+            id: rawId,
+            role: 'assistant',
+            createdAt: now,
+            content: payload.rawText,
+            rawPayload: {...payload.rawPayload, 'bg_origin_device_id': origin},
+          ),
+          summary: payload.displayText,
+          shouldCommit: shouldCommit,
+        ),
+      );
+      if (row == null) {
+        return AutoReplyDispatchResult.skipped(
+          invalidReason ?? 'delivery_anchor_no_longer_active',
+        );
       }
-      // Same as the background isolate's delivery: every proactive message
-      // counts as unread; an open chat page that shows it clears the count.
-      await _ref
-          .read(conversationRepositoryProvider)
-          .incrementUnread(targetConversationId);
+
+      try {
+        await _ref.read(chatHistoryStoreProvider).publishBackgroundAnchor(row);
+      } catch (e) {
+        // The durable anchor is already delivered. A cache fault cannot
+        // turn it into a send failure or prevent media preparation.
+        AppLogger.warning(
+          'AutoReplyDispatchService',
+          'Failed to refresh background anchor in timeline',
+          metadata: {'errorType': e.runtimeType.toString()},
+        );
+      }
+      if (BackgroundMessageReprocessor.hasMediaTags(normalizedReply)) {
+        await _ref.read(backgroundMessageReprocessorProvider).reprocessMessage(
+          row,
+          timeout: backgroundMediaBudget,
+          skipClaimGuard: true,
+        );
+      }
       AppLogger.info(
         'AutoReplyDispatchService',
         'Auto-reply delivered by background agent runtime',
@@ -374,7 +356,6 @@ class AutoReplyDispatchService {
           'targetConversationId': targetConversationId,
           'usedCachedContent': trigger.hasCachedContent,
           'replyLength': normalizedReply.length,
-          'pluginEvents': apiResult.pluginEvents.length,
         },
       );
       return const AutoReplyDispatchResult.success();

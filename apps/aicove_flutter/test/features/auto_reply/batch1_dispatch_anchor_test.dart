@@ -10,7 +10,8 @@ import 'package:aicove_flutter/src/features/chat/domain/message.dart';
 import 'package:aicove_flutter/src/features/chat/services/chat_send_service.dart';
 import 'package:aicove_flutter/src/features/chat/services/chat_tts_handler.dart';
 import 'package:aicove_flutter/src/features/chat/services/chat_types.dart';
-import 'package:aicove_flutter/src/core/app_logger.dart';
+import 'package:aicove_flutter/src/core/models/message_block.dart';
+import 'package:aicove_flutter/src/features/chat/services/conversation_short_window_store.dart';
 import 'package:aicove_flutter/src/features/plugins/domain/plugin.dart';
 import 'package:aicove_flutter/src/features/settings/app_settings.dart';
 import 'package:drift/drift.dart' show Value;
@@ -39,56 +40,36 @@ class _Settings extends AppSettingsNotifier {
   Future<AppSettings> build() async => mapUiModelsToAppSettings({});
 }
 
-class _Send implements ChatSendService {
-  _Send(this.raw);
-  final Message raw;
+class _Send extends ChatSendService {
+  _Send(super.ref);
 
   @override
   Future<ApiCallResult> processAssistantReplyWithPlugins({
     required Conversation conv,
     required String rawReplyText,
   }) async => ApiCallResult(
+    rawReplyText: rawReplyText,
     replyText: rawReplyText,
-    processedText: rawReplyText,
+    processedText: 'reply',
     pluginEvents: const [],
     toolResults: const [],
   );
-
-  @override
-  AssistantMessageBuildResult buildAssistantMessages({
-    required ApiCallResult apiResult,
-    required AppSettings settings,
-    String? rawMessageId,
-    DateTime? createdAt,
-  }) => AssistantMessageBuildResult(
-    rawMessage: raw,
-    messages: [raw],
-    lastMessageText: 'reply',
-  );
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _Delivery implements ChatTtsHandler {
   _Delivery(this.run);
-  final Future<void> Function(FutureOr<bool> Function() guard) run;
+  final Future<List<Message>> Function(Message raw) run;
 
   @override
-  Future<void> deliverSegmentedMessages({
+  Future<List<Message>> prepareBackgroundSnapshot({
     required String convId,
-    required String userMsgId,
+    required Message rawMessage,
     required AssistantMessageBuildResult buildResult,
     required String replyText,
     required List<PluginEvent> pluginEvents,
     required bool ttsEnabled,
-    bool appendAfterStreamText = false,
-    List<String>? streamTextMessageIds,
-    List<Message>? streamPendingTtsMessages,
-    bool streamTtsResolutionManaged = false,
-    TraceLogger? trace,
-    FutureOr<bool> Function()? shouldCommit,
-  }) => run(shouldCommit!);
+    bool fallbackFailedMedia = false,
+  }) => run(rawMessage);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -96,18 +77,13 @@ class _Delivery implements ChatTtsHandler {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  for (final observeBeforeClear in [true, false]) {
-    test('clearing a committed anchor stops subsequent segments '
-        '(observed before clear: $observeBeforeClear)', () async {
+  for (final deletedWhilePreparing in [false, true]) {
+    test('dispatch waits for full media without publishing pending blocks '
+        '(anchor deleted: $deletedWhilePreparing)', () async {
       SharedPreferences.setMockInitialValues({});
       final database = db.AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(database.close);
       final now = DateTime.now();
-      final raw = Message.text(
-        id: 'raw_reply',
-        role: 'assistant',
-        content: 'reply',
-        createdAt: now,
-      );
       await database
           .into(database.conversations)
           .insert(
@@ -119,70 +95,103 @@ void main() {
               updatedAt: now.millisecondsSinceEpoch,
             ),
           );
-      var guarded = false;
+      final entered = Completer<Message>();
+      final release = Completer<void>();
       final container = ProviderContainer(
         overrides: [
           databaseProvider.overrideWithValue(database),
           conversationsProvider.overrideWith(_Conversations.new),
           appSettingsProvider.overrideWith(_Settings.new),
-          chatSendServiceProvider.overrideWithValue(_Send(raw)),
+          chatSendServiceProvider.overrideWith(_Send.new),
           chatTtsHandlerProvider.overrideWithValue(
-            _Delivery((guard) async {
-              // Entry and pre-write checks may repeat before the raw row exists.
-              expect(await guard(), isTrue);
-              expect(await guard(), isTrue);
-              await database
-                  .into(database.messages)
-                  .insert(
-                    db.MessagesCompanion.insert(
-                      id: raw.id,
-                      conversationId: _convId,
-                      role: 'assistant',
-                      content: 'reply',
-                      createdAt: now.millisecondsSinceEpoch,
+            _Delivery((raw) async {
+              entered.complete(raw);
+              await release.future;
+              return [
+                Message.fromBlocks(
+                  id: '${raw.id}_image',
+                  role: 'assistant',
+                  sourceMessageId: raw.id,
+                  blocks: [
+                    ImageBlock(
+                      messageId: '${raw.id}_image',
+                      url: 'https://example.invalid/generated.png',
                     ),
-                  );
-              if (observeBeforeClear) expect(await guard(), isTrue);
-              await (database.update(
-                database.messages,
-              )..where((m) => m.id.equals(raw.id))).write(
-                db.MessagesCompanion(
-                  deletedAt: Value(now.millisecondsSinceEpoch),
+                  ],
+                  createdAt: raw.createdAt,
                 ),
-              );
-              expect(await guard(), isFalse);
-              guarded = true;
+              ];
             }),
           ),
         ],
       );
-      try {
-        await container.read(conversationsProvider.future);
-        final result = await container
-            .read(autoReplyDispatchServiceProvider)
-            .dispatchTestTrigger(
-              AutoReplyTrigger(
-                id: 'trigger',
-                title: 'check in',
-                type: AutoReplyTriggerType.delay,
-                status: AutoReplyTriggerStatus.prepared,
-                createdAt: now,
-                nextFireAt: now,
-                allowNight: true,
-                requireExact: false,
-                delayMinutes: 1,
-                manual: false,
-                conversationId: _convId,
-                cachedContent: 'reply',
-                preparedAt: now,
-              ),
-            );
-        expect(guarded, isTrue);
-        expect(result.success, isFalse);
-        expect(result.reason, 'delivery_anchor_no_longer_active');
-      } finally {
-        container.dispose();
-        await database.close();
+      addTearDown(container.dispose);
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      await container.read(conversationsProvider.future);
+      final cache = container.read(conversationTimelineCacheProvider);
+      await cache.loadCachedMessages(_convId);
+      var finished = false;
+      final sending = container
+          .read(autoReplyDispatchServiceProvider)
+          .dispatchTestTrigger(
+            AutoReplyTrigger(
+              id: 'trigger',
+              title: 'check in',
+              type: AutoReplyTriggerType.delay,
+              status: AutoReplyTriggerStatus.prepared,
+              createdAt: now,
+              nextFireAt: now,
+              allowNight: true,
+              requireExact: false,
+              delayMinutes: 1,
+              manual: false,
+              conversationId: _convId,
+              cachedContent: 'reply<image>月亮</image>',
+              preparedAt: now,
+            ),
+          )
+          .whenComplete(() => finished = true);
+      final raw = await entered.future.timeout(const Duration(seconds: 5));
+      expect(raw.id, startsWith('bg_test_'));
+      expect(finished, isFalse);
+      final before = await database.select(database.messages).getSingle();
+      expect(before.id, raw.id);
+      expect(
+        cache
+            .peekWindow(conversationId: _convId, limit: 10)!
+            .messages
+            .single
+            .displayText,
+        'reply',
+      );
+      expect(await database.select(database.messageBlocks).get(), isEmpty);
+      if (deletedWhilePreparing) {
+        await (database.update(
+          database.messages,
+        )..where((m) => m.id.equals(raw.id))).write(
+          db.MessagesCompanion(deletedAt: Value(now.millisecondsSinceEpoch)),
+        );
+      }
+      release.complete();
+      expect((await sending).success, isTrue);
+      final after = await database.select(database.messages).getSingle();
+      expect(after.id, before.id);
+      expect(after.createdAt, before.createdAt);
+      if (deletedWhilePreparing) {
+        expect(after.rawPayload, before.rawPayload);
+        expect(after.deletedAt, isNotNull);
+      } else {
+        expect(after.rawPayload, contains('"bg_reprocessed":true'));
+        final blocks = cache
+            .peekWindow(conversationId: _convId, limit: 10)!
+            .messages
+            .expand((m) => m.blocks ?? <MessageBlock>[]);
+        expect(
+          blocks.whereType<ImageBlock>().single.url,
+          'https://example.invalid/generated.png',
+        );
       }
     });
   }

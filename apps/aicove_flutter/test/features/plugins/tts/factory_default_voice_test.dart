@@ -30,7 +30,7 @@ void main() {
       targets: const [
         VoicePresetTarget(
           providerId: 'fish_audio',
-          modelId: 's2.1-pro-free',
+          modelId: 's3-pro-free',
           adapterId: 'fish_audio',
         ),
       ],

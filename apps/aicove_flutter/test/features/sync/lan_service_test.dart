@@ -2195,4 +2195,155 @@ void main() {
       expect(chunks, 4);
     },
   );
+  test(
+    'new local edits reset exhausted retry budget and sync when peer returns',
+    () async {
+      final timers = await automaticA();
+      await pair();
+      await settle();
+      await sb.foreground(false);
+      await sa.synchronize();
+      for (var i = 0; i < 4; i++) {
+        final logs = roundLogs().length;
+        timers.singleWhere((t) => t.isActive).fire();
+        await waitFor(() => roundLogs().length > logs);
+        await settle();
+      }
+      expect(timers.where((t) => t.isActive), isEmpty);
+
+      await a.local.db.customInsert(
+        'INSERT INTO conversations(id,title,display_name,created_at,updated_at) VALUES(?,?,?,?,?)',
+        variables: const [
+          Variable('conv-after-exhaust'),
+          Variable('C'),
+          Variable('C'),
+          Variable(10),
+          Variable(10),
+        ],
+        updates: {a.local.db.conversations},
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      await settle();
+      // 新编辑触发过一轮失败后应重新安排重试定时器（此前 _retryAttempts 已达 4 会永久停止）。
+      expect(timers.where((t) => t.isActive), hasLength(1));
+
+      await sb.foreground(true);
+      sa.peers.peers['b']!.endpoints = await sb.transport.addresses();
+      final logsBeforeRetry = roundLogs().length;
+      timers.singleWhere((t) => t.isActive).fire();
+      await waitFor(() => roundLogs().length > logsBeforeRetry);
+      await settle();
+      expect(
+        await b.local.read('conversations', 'conv-after-exhaust'),
+        isNotNull,
+      );
+    },
+  );
+  test(
+    'pending role deletion conflict does not block outbound push or mark peer offline',
+    () async {
+      await seedLan(a);
+      await pair();
+      await a.local.db.transaction(() async {
+        await a.local.execute('DELETE FROM messages WHERE conversation_id=?', [
+          'role',
+        ]);
+        await a.local.execute('DELETE FROM conversations WHERE id=?', ['role']);
+      });
+      await b.local.execute('UPDATE messages SET content=? WHERE id=?', [
+        '手机离线编辑',
+        'message',
+      ]);
+      await b.local.db.transaction(() async {
+        await b.local.execute(
+          'INSERT INTO conversations(id,title,display_name,created_at,updated_at) VALUES(?,?,?,?,?)',
+          ['role2', 'R2', 'R2', 20, 20],
+        );
+        await b.local.execute(
+          'INSERT INTO messages(id,conversation_id,role,content,created_at) VALUES(?,?,?,?,?)',
+          ['msg2', 'role2', 'user', '跨会话新消息', 21],
+        );
+      });
+
+      await sb.synchronize();
+      expect(await a.local.read('conversations', 'role2'), isNotNull);
+      expect(
+        (await a.local.read('messages', 'msg2'))?.payload['row']['content'],
+        '跨会话新消息',
+      );
+      final peerView = sb.state.peers.single;
+      expect(peerView.online, isTrue);
+      expect(peerView.error, contains('角色仍有保留的聊天'));
+    },
+  );
+  test(
+    'LanMedia.reconcileQueue scans paged active messages without dropping late references',
+    () async {
+      await seedLan(b);
+      final file = File('${root.path}/late-ref.bin')..writeAsBytesSync([7, 8, 9]);
+      final record = await b.media.register(
+        file.path,
+        createdAtMs: 1,
+        mimeType: 'application/octet-stream',
+      );
+      await b.local.db.transaction(() async {
+        for (var i = 0; i < 300; i++) {
+          final isLateTarget = i == 295;
+          await b.local.execute(
+            'INSERT INTO messages(id,conversation_id,role,content,created_at,raw_payload) VALUES(?,?,?,?,?,?)',
+            [
+              'paged-msg-$i',
+              'role',
+              'user',
+              'msg $i',
+              100 + i,
+              isLateTarget
+                  ? jsonEncode({
+                      'projectedMessages': [
+                        {
+                          'id': 'v-$i',
+                          'role': 'user',
+                          'content': 'msg $i',
+                          'createdAt': 100 + i,
+                          'blocks': [
+                            {
+                              'id': 'blk-$i',
+                              'type': 'file',
+                              'filePath': record.asset.reference,
+                              'fileName': 'late-ref.bin',
+                              'fileSize': 3,
+                              'mimeType': 'application/octet-stream',
+                            },
+                          ],
+                        },
+                      ],
+                    })
+                  : null,
+            ],
+          );
+        }
+      });
+      await file.delete();
+      await File(await b.media.originalDestination(record.asset.id)).delete();
+      final missingAsset = record.asset.toJson();
+      final orphanAsset = {
+        ...missingAsset,
+        'id': '0' * 64,
+        'original_sha256': '1' * 64,
+      };
+      await b.local.execute(
+        'INSERT INTO lan_media_queue(media_id,peer_id,asset_json) VALUES(?,?,?)',
+        [record.asset.id, 'a', jsonEncode(missingAsset)],
+      );
+      await b.local.execute(
+        'INSERT INTO lan_media_queue(media_id,peer_id,asset_json) VALUES(?,?,?)',
+        ['0' * 64, 'a', jsonEncode(orphanAsset)],
+      );
+
+      final removed = await sb.media.reconcileQueue();
+      expect(removed, 1);
+      final remaining = await b.local.rows('SELECT media_id FROM lan_media_queue');
+      expect(remaining.map((r) => r['media_id']), [record.asset.id]);
+    },
+  );
 }

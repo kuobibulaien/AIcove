@@ -54,7 +54,7 @@ void main() {
         prompts: _pack('fish_audio', 's2.1-pro-free'),
       ).buildTagSemanticsPrompt();
 
-      expect(prompt, contains('Fish Audio (S2/S2.1) 语音控制'));
+      expect(prompt, contains('Fish Audio (S2/S2.1/S3) 语音控制'));
       expect(prompt, contains('[窃窃私语]'));
       expect(prompt, contains('[笑着说]'));
       expect(prompt, contains('[长停顿]'));

@@ -411,7 +411,7 @@ class ConversationExporter {
       );
     }
 
-    final ext = p.extension(sourceFile.path);
+    final ext = sanitizeArchiveExtension(p.extension(sourceFile.path));
     final targetPath = 'files/${genId('file')}$ext';
     final targetFile = File(p.join(targetDir.parent.path, targetPath));
 
@@ -419,13 +419,16 @@ class ConversationExporter {
     return targetPath;
   }
 
-  // 保留应用已有的内置资源/网络引用，但不能把本机私有路径冒充可移植图片。
+  // 保留应用已有的内置资源/网络引用/合法内联图片，但不能把本机私有路径冒充可移植图片。
   String? _portableImageReference(String? value) {
     if (value == null) return null;
-    if (value.startsWith('assets/') ||
-        value.startsWith('http://') ||
-        value.startsWith('https://')) {
-      return value;
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) return null;
+    if (trimmed.startsWith('assets/') ||
+        trimmed.startsWith('http://') ||
+        trimmed.startsWith('https://') ||
+        isPortableDataImage(trimmed)) {
+      return trimmed;
     }
     return null;
   }
@@ -443,8 +446,8 @@ class ConversationExporter {
           _portableImageReference(dbConv.avatarUrl),
       'character_image_file': fileMapping[dbConv.characterImage] ??
           _portableImageReference(dbConv.characterImage),
-      'chat_background_image_file':
-          fileMapping[dbConv.chatBackgroundImage] ?? dbConv.chatBackgroundImage,
+      'chat_background_image_file': fileMapping[dbConv.chatBackgroundImage] ??
+          _portableImageReference(dbConv.chatBackgroundImage),
       'chat_background_mask_opacity': dbConv.chatBackgroundMaskOpacity,
       'chat_background_framing': dbConv.chatBackgroundFraming,
       'voice_file': dbConv.voiceFile,

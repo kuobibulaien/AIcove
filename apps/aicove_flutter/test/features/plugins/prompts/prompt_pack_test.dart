@@ -401,6 +401,7 @@ void main() {
         'builtin.tts.fish_s2',
       );
       expect(_auto('tts', 'fish_audio', 's2-pro'), 'builtin.tts.fish_s2');
+      expect(_auto('tts', 'fish_audio', 's3-pro-free'), 'builtin.tts.fish_s2');
       expect(_auto('tts', 'fish_audio', 's1'), 'builtin.tts.fish_s1');
       expect(_auto('tts', 'minimax', 'speech-2.8-hd'), 'builtin.tts.minimax');
       expect(
@@ -516,7 +517,7 @@ void main() {
           )
           .render(PromptScopes.ttsChat, {'max_chars_per_chunk': 30});
       expect(text, contains('不要超过 30 个字'));
-      expect(text, contains('【Fish Audio (S2/S2.1) 语音控制】'));
+      expect(text, contains('【Fish Audio (S2/S2.1/S3) 语音控制】'));
       expect(text, contains('[高潮的娇喘]'));
       expect(text, contains('严禁包含颜文字'));
       expect(text, isNot(contains('MiniMax')));

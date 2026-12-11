@@ -207,6 +207,9 @@ void main() {
     // 一个失败、其余全部成功（补位的新探测逐轮放行直到清空）
     settings.completers['model-01']!.completeError(Exception('boom'));
     await tester.pump();
+    // 列表行内不显示报错文字，且并发未全部结束前不提前弹窗
+    expect(find.text('boom'), findsNothing);
+    expect(find.byType(MeoTalkDialog), findsNothing);
     while (settings.completers.values.any((c) => !c.isCompleted)) {
       for (final completer in settings.completers.values) {
         if (!completer.isCompleted) completer.complete('ok');
@@ -214,12 +217,100 @@ void main() {
       await tester.pump();
     }
     await tester.pumpAndSettle();
+    // 全部结束后弹出报错弹窗，展示完整错误
+    expect(find.byType(MeoTalkDialog), findsOneWidget);
+    expect(find.text('测试失败'), findsOneWidget);
+    expect(find.text('boom'), findsOneWidget);
+    await tester.tap(find.text('知道了'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(MeoTalkDialog), findsNothing);
+    expect(find.text('boom'), findsNothing);
     expect(find.byIcon(Icons.check_circle), findsWidgets);
     expect(find.byIcon(Icons.cancel), findsOneWidget);
+    expect(find.text('查看报错 (1)'), findsOneWidget);
     expect(
       find.text('已测 14/14 · 成功 13 · 失败 1\n绘图、语音模型会真实生成一次，可能计费'),
       findsOneWidget,
     );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('multiple failed models merge into a single error dialog', (
+    tester,
+  ) async {
+    String? copiedText;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copiedText = (call.arguments as Map)['text'] as String?;
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+
+    final settings = await pumpSheet(tester);
+    await tester.tap(find.text('全部测试'));
+    await tester.pump();
+
+    settings.completers['model-00']!.completeError(
+      Exception('HTTP 401: Invalid API key'),
+    );
+    settings.completers['model-02']!.completeError(
+      Exception('HTTP 401: Invalid API key'),
+    );
+    settings.completers['model-03']!.completeError(
+      Exception('Request timeout after 30s'),
+    );
+    await tester.pump();
+
+    // 尚有其他模型在跑，不提前弹窗，列表内也不展示报错文本
+    expect(find.byType(MeoTalkDialog), findsNothing);
+    expect(find.textContaining('HTTP 401'), findsNothing);
+
+    while (settings.completers.values.any((c) => !c.isCompleted)) {
+      for (final completer in settings.completers.values) {
+        if (!completer.isCompleted) completer.complete('ok');
+      }
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+
+    // 合并到同一个弹窗展示，相同报错归为一组
+    expect(find.byType(MeoTalkDialog), findsOneWidget);
+    expect(find.text('测试失败 (3)'), findsOneWidget);
+    expect(find.text('Alpha Model、model-02'), findsOneWidget);
+    expect(find.text('HTTP 401: Invalid API key'), findsOneWidget);
+    expect(find.text('Request timeout after 30s'), findsOneWidget);
+
+    // 复制全部报错且不关闭弹窗
+    await tester.tap(find.text('复制'));
+    await tester.pump();
+    expect(copiedText, contains('Alpha Model、model-02'));
+    expect(copiedText, contains('HTTP 401: Invalid API key'));
+    expect(copiedText, contains('model-03'));
+    expect(copiedText, contains('Request timeout after 30s'));
+    expect(find.byType(MeoTalkDialog), findsOneWidget);
+
+    // 关闭弹窗后，列表里依然只有模型名，点底部「查看报错 (3)」可重开
+    await tester.tap(find.text('知道了'));
+    await tester.pumpAndSettle();
+    expect(find.byType(MeoTalkDialog), findsNothing);
+    expect(find.textContaining('HTTP 401'), findsNothing);
+    expect(find.text('查看报错 (3)'), findsOneWidget);
+
+    await tester.tap(find.text('查看报错 (3)'));
+    await tester.pumpAndSettle();
+    expect(find.byType(MeoTalkDialog), findsOneWidget);
+    expect(find.text('测试失败 (3)'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
     expect(tester.takeException(), isNull);
   });
 
@@ -299,23 +390,45 @@ void main() {
       await tester.pump();
       settings.completers['model-00']!.complete('ok');
       settings.completers['model-02']!.complete('ok');
-      settings.completers['model-03']!.completeError(Exception('boom'));
+      settings.completers['model-03']!.completeError(
+        Exception('HTTP 401: Invalid API key, please check your token'),
+      );
       await tester.pump();
       await tester.pump();
 
-      await tester.runAsync(() async {
-        final boundary =
-            capture.currentContext!.findRenderObject()
-                as RenderRepaintBoundary;
-        final image = await boundary.toImage(pixelRatio: 1.5);
-        final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-        final file = File(
-          '../../.codex-temp/model-test-sheet/${dark ? 'dark' : 'light'}.png',
-        );
-        await file.parent.create(recursive: true);
-        await file.writeAsBytes(bytes!.buffer.asUint8List());
-        image.dispose();
-      });
+      Future<void> writeCapture(String name) async {
+        await tester.runAsync(() async {
+          final boundary =
+              capture.currentContext!.findRenderObject()
+                  as RenderRepaintBoundary;
+          final image = await boundary.toImage(pixelRatio: 1.5);
+          final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+          final file = File('../../.codex-temp/model-test-sheet/$name.png');
+          await file.parent.create(recursive: true);
+          await file.writeAsBytes(bytes!.buffer.asUint8List());
+          image.dispose();
+        });
+      }
+
+      // 1. 模型列表预览（仅显示模型名与状态，底部带「查看报错」按钮）
+      await writeCapture(dark ? 'dark' : 'light');
+
+      // 2. 全部跑完并触发多模型合并报错弹窗预览
+      settings.completers['model-01']!.completeError(
+        Exception('HTTP 401: Invalid API key, please check your token'),
+      );
+      settings.completers['model-05']!.completeError(
+        Exception('HTTP 429: Rate limit exceeded, retry after 60 seconds'),
+      );
+      await tester.pump();
+      while (settings.completers.values.any((c) => !c.isCompleted)) {
+        for (final completer in settings.completers.values) {
+          if (!completer.isCompleted) completer.complete('ok');
+        }
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      await writeCapture(dark ? 'error-dialog-dark' : 'error-dialog-light');
     });
   }
 }

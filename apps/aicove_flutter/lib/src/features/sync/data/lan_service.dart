@@ -148,6 +148,7 @@ class LanService implements LanSyncPort {
 
   void _peerAvailable(LanPeer peer) {
     if (!automatic || !_active || peers.peers[peer.id] != peer) return;
+    _retryAttempts = 0;
     unawaited(synchronize());
   }
 
@@ -164,6 +165,7 @@ class LanService implements LanSyncPort {
 
   void _queueChange({bool external = false}) {
     if (!automatic || !_active) return;
+    _retryAttempts = 0;
     _externalChanged = _externalChanged || external;
     _debounce ??= Timer(const Duration(milliseconds: 300), () {
       _debounce = null;
@@ -449,16 +451,35 @@ class LanService implements LanSyncPort {
               id,
               endpoints,
             ) {
-              _nearby[id] = endpoints;
+              var ordered = prioritizeLanEndpoints(endpoints);
+              final existingFirst = peers.peers[id]?.endpoints.firstOrNull;
+              if (existingFirst != null &&
+                  !existingFirst.host.startsWith('169.254.') &&
+                  ordered.any(
+                    (e) =>
+                        e.host == existingFirst.host &&
+                        e.port == existingFirst.port,
+                  )) {
+                ordered = [
+                  existingFirst,
+                  ...ordered.where(
+                    (e) =>
+                        e.host != existingFirst.host ||
+                        e.port != existingFirst.port,
+                  ),
+                ];
+              }
+              _nearby[id] = ordered;
               final peer = peers.peers[id];
               if (peer == null || !_active) return;
               final same = listEquals(
                 peer.endpoints.map((e) => (e.host, e.port)).toList(),
-                endpoints.map((e) => (e.host, e.port)).toList(),
+                ordered.map((e) => (e.host, e.port)).toList(),
               );
               if (same && peer.online && peer.error == null) return;
-              peer.endpoints = endpoints;
+              peer.endpoints = ordered;
               unawaited(peers.save().catchError((Object _) {}));
+              _retryAttempts = 0;
               if (automatic) unawaited(synchronize());
             });
             _advertised = advertised;
@@ -530,6 +551,7 @@ class LanService implements LanSyncPort {
         (!automatic || _dbChanges != null)) {
       return;
     }
+    if (active) _retryAttempts = 0;
     _foreground = active;
     await _reconcile();
   });
@@ -934,7 +956,13 @@ class LanService implements LanSyncPort {
     Future<void> Function() transferred,
   ) async {
     var ok = true;
+    var attempted = false;
     for (final hash in (item['hashes'] as List).cast<String>()) {
+      if (!_active || (attempted && !peer.online)) {
+        ok = false;
+        break;
+      }
+      attempted = true;
       LanRevision? revision;
       final clock = Stopwatch()..start();
       try {
@@ -986,19 +1014,26 @@ class LanService implements LanSyncPort {
     var done = 0;
     await _metadata('正在接收聊天与设置（已接收 $_roundPulled 条）', startProgress);
     var ok = true;
+    var attempted = false;
     for (final item in items) {
+      if (!_active || (attempted && !peer.online)) {
+        ok = false;
+        break;
+      }
       final wanted = (item['hashes'] as List)
           .where(missing.contains)
           .toSet()
           .toList();
-      if (wanted.isNotEmpty &&
-          !await _pullItem(peer, {...item as Map, 'hashes': wanted}, () {
-            done++;
-            final p =
-                startProgress + (endProgress - startProgress) * (done / total);
-            return _metadata('正在接收聊天与设置（已接收 $_roundPulled 条）', p);
-          })) {
-        ok = false;
+      if (wanted.isNotEmpty) {
+        attempted = true;
+        if (!await _pullItem(peer, {...item as Map, 'hashes': wanted}, () {
+          done++;
+          final p =
+              startProgress + (endProgress - startProgress) * (done / total);
+          return _metadata('正在接收聊天与设置（已接收 $_roundPulled 条）', p);
+        })) {
+          ok = false;
+        }
       }
       missing.removeAll(wanted);
     }
@@ -1068,8 +1103,14 @@ class LanService implements LanSyncPort {
   }) async {
     if (hashes.isEmpty) return true;
     var ok = true;
+    var attempted = false;
     await _metadata('正在发送聊天与设置（已发送 $_roundPushed 条）', startProgress);
     for (var index = 0; index < hashes.length; index++) {
+      if (!_active || (attempted && !peer.online)) {
+        ok = false;
+        break;
+      }
+      attempted = true;
       try {
         if (!await _pushRevision(peer, hashes[index])) ok = false;
       } catch (_) {
@@ -1324,7 +1365,13 @@ class LanService implements LanSyncPort {
             }
           } while (_active);
           await _metadata('正在同步删除记录', 0.56);
-          await _drainDeletions(peer);
+          String? deletionError;
+          try {
+            await _drainDeletions(peer);
+          } on LanSyncFailure catch (e) {
+            complete = false;
+            deletionError = e.message;
+          }
           await _metadata('正在整理本机修改', 0.58);
           await repository.capture();
           final fullPushRecent = await repository.recentChanges();
@@ -1446,7 +1493,8 @@ class LanService implements LanSyncPort {
             }
           }
           peer.online = true;
-          peer.error = complete ? null : '部分记录未同步，将在下一轮重试';
+          peer.error =
+              deletionError ?? (complete ? null : '部分记录未同步，将在下一轮重试');
         } catch (e) {
           _roundComplete = false;
           _roundFailed++;

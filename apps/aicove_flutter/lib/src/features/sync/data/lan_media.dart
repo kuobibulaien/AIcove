@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -47,93 +48,123 @@ class LanMedia {
     [row['media_id'], row['peer_id'], row['asset_json']],
   );
 
+  void _visitReferences(
+    Object? node,
+    Set<String> ids,
+    Set<String> paths, [
+    String key = '',
+  ]) {
+    if (const {
+      'text',
+      'content',
+      'prompt',
+      'negativePrompt',
+      'promptText',
+      'arguments',
+    }.contains(key)) {
+      return;
+    }
+    if (node is Map) {
+      for (final entry in node.entries) {
+        _visitReferences(entry.value, ids, paths, entry.key.toString());
+      }
+    } else if (node is List) {
+      for (final value in node) {
+        _visitReferences(value, ids, paths);
+      }
+    } else if (node is String) {
+      if (node.startsWith('{') || node.startsWith('[')) {
+        try {
+          _visitReferences(jsonDecode(node), ids, paths);
+        } on FormatException {
+          /* Ordinary string setting. */
+        }
+      } else {
+        final id = mediaIdFromReference(node);
+        if (id != null) ids.add(id);
+        final path = node.startsWith('file://') ? node.substring(7) : node;
+        if (p.isAbsolute(path)) paths.add(path);
+        final localId = RegExp(
+          r'/assets/([0-9a-f]{64})/original\.[a-z0-9]+$',
+        ).firstMatch(path);
+        if (localId != null && path.startsWith('${media.root.path}/')) {
+          ids.add(localId[1]!);
+        }
+      }
+    }
+  }
+
+  void _collectMessageReferences(
+    Map<String, dynamic> row,
+    List<Map<String, dynamic>> rowBlocks,
+    Set<String> ids,
+    Set<String> paths,
+  ) {
+    final document = CloudMediaCodec.normalizeMessagePayload('messages', {
+      'row': row,
+      'message_blocks': rowBlocks,
+    });
+    final current = Map<String, dynamic>.from(document['row'] as Map);
+    final raw = current['raw_payload'];
+    if (current['role'] == 'assistant' && raw is String) {
+      try {
+        final payload = jsonDecode(raw);
+        if (payload is Map &&
+            ChatMessageProjectionCodec.hasProjectionSemantics(
+              Map<String, dynamic>.from(payload),
+            )) {
+          // Retained snapshots are aliases, not extra current file owners.
+          current['raw_payload'] = jsonEncode(
+            ChatMessageProjectionCodec.removeProjectedMessages(
+              Map<String, dynamic>.from(payload),
+            ),
+          );
+        }
+      } on FormatException {
+        // Legacy malformed payloads still have independently stored blocks.
+      }
+    }
+    _visitReferences({...document, 'row': current}, ids, paths);
+  }
+
   /// Only current business references own download work. Historical revisions
   /// still retain their media identities and remain decodable.
   Future<Set<String>> _activeReferences(Iterable<String> candidates) async {
     final ids = <String>{};
     final paths = <String>{};
-    void visit(Object? node, [String key = '']) {
-      if (const {
-        'text',
-        'content',
-        'prompt',
-        'negativePrompt',
-        'promptText',
-        'arguments',
-      }.contains(key))
-        return;
-      if (node is Map) {
-        for (final entry in node.entries) {
-          visit(entry.value, entry.key.toString());
-        }
-      } else if (node is List) {
-        for (final value in node) {
-          visit(value);
-        }
-      } else if (node is String) {
-        if (node.startsWith('{') || node.startsWith('[')) {
-          try {
-            visit(jsonDecode(node));
-          } on FormatException {
-            /* Ordinary string setting. */
-          }
-        } else {
-          final id = mediaIdFromReference(node);
-          if (id != null) ids.add(id);
-          final path = node.startsWith('file://') ? node.substring(7) : node;
-          if (p.isAbsolute(path)) paths.add(path);
-          final localId = RegExp(
-            r'/assets/([0-9a-f]{64})/original\.[a-z0-9]+$',
-          ).firstMatch(path);
-          if (localId != null && path.startsWith('${media.root.path}/'))
-            ids.add(localId[1]!);
-        }
-      }
-    }
 
-    final blocks = <String, List<Map<String, dynamic>>>{};
-    for (final b in await local.rows(
-      '''SELECT b.* FROM message_blocks b JOIN messages m ON m.id=b.message_id
-      WHERE m.deleted_at IS NULL AND m.replaced_by IS NULL AND b.deleted_at IS NULL''',
-    )) {
-      (blocks[b['message_id'] as String] ??= []).add(b);
-    }
-    for (final row in await local.rows(
-      'SELECT * FROM messages WHERE deleted_at IS NULL AND replaced_by IS NULL',
-    )) {
-      final document = CloudMediaCodec.normalizeMessagePayload('messages', {
-        'row': row,
-        'message_blocks': blocks[row['id']] ?? [],
-      });
-      final current = Map<String, dynamic>.from(document['row'] as Map);
-      final raw = current['raw_payload'];
-      if (current['role'] == 'assistant' && raw is String) {
-        try {
-          final payload = jsonDecode(raw);
-          if (payload is Map &&
-              ChatMessageProjectionCodec.hasProjectionSemantics(
-                Map<String, dynamic>.from(payload),
-              )) {
-            // Retained snapshots are aliases, not extra current file owners.
-            current['raw_payload'] = jsonEncode(
-              ChatMessageProjectionCodec.removeProjectedMessages(
-                Map<String, dynamic>.from(payload),
-              ),
-            );
-          }
-        } on FormatException {
-          // Legacy malformed payloads still have independently stored blocks.
-        }
-      }
-      visit({...document, 'row': current});
-    }
     for (final table in ['conversations', 'providers']) {
       for (final row in await local.rows('SELECT * FROM $table')) {
-        visit(row);
+        _visitReferences(row, ids, paths);
       }
     }
     for (final document in await local.external()) {
-      visit(document.payload);
+      _visitReferences(document.payload, ids, paths);
+    }
+    var afterMessageId = '';
+    while (true) {
+      final msgRows = await local.rows(
+        '''SELECT * FROM messages
+        WHERE deleted_at IS NULL AND replaced_by IS NULL AND id>?
+        ORDER BY id LIMIT 250''',
+        [afterMessageId],
+      );
+      if (msgRows.isEmpty) break;
+      afterMessageId = msgRows.last['id'] as String;
+      final msgIds = [for (final r in msgRows) r['id'] as String];
+      final placeholders = List.filled(msgIds.length, '?').join(',');
+      final blocks = <String, List<Map<String, dynamic>>>{};
+      for (final b in await local.rows(
+        '''SELECT * FROM message_blocks
+        WHERE deleted_at IS NULL AND message_id IN ($placeholders)''',
+        msgIds,
+      )) {
+        (blocks[b['message_id'] as String] ??= []).add(b);
+      }
+      for (final row in msgRows) {
+        _collectMessageReferences(row, blocks[row['id']] ?? [], ids, paths);
+      }
+      await Future<void>.delayed(Duration.zero);
     }
     // Audio decode preserves an existing originalDestination, including a
     // missing picker/cache path outside this store's managed assets directory.
@@ -142,6 +173,75 @@ class LanMedia {
       if (paths.contains(record?.originalPath)) ids.add(id);
     }
     return ids;
+  }
+
+  Future<bool> _hasLiveReferenceFallback(String mediaId) async {
+    final record = await media.load(mediaId);
+    final originalPath = record?.originalPath;
+    final ids = <String>{};
+    final paths = <String>{};
+    bool matches() =>
+        ids.contains(mediaId) ||
+        (originalPath != null && paths.contains(originalPath));
+
+    final msgHits = await local.rows(
+      '''SELECT * FROM messages
+      WHERE deleted_at IS NULL AND replaced_by IS NULL
+        AND (instr(COALESCE(raw_payload,''),?)>0
+          OR (? IS NOT NULL AND instr(COALESCE(raw_payload,''),?)>0))''',
+      [mediaId, originalPath, originalPath],
+    );
+    final blockParentIds = (await local.rows(
+      '''SELECT DISTINCT b.message_id FROM message_blocks b
+      JOIN messages m ON m.id=b.message_id
+      WHERE m.deleted_at IS NULL AND m.replaced_by IS NULL
+        AND b.deleted_at IS NULL
+        AND (instr(b.data,?)>0
+          OR (? IS NOT NULL AND instr(b.data,?)>0))''',
+      [mediaId, originalPath, originalPath],
+    )).map((r) => r['message_id'] as String).toSet();
+
+    final candidateMsgs = <String, Map<String, dynamic>>{
+      for (final r in msgHits) r['id'] as String: r,
+    };
+    final missingParents =
+        blockParentIds.where((id) => !candidateMsgs.containsKey(id)).toList();
+    if (missingParents.isNotEmpty) {
+      final placeholders = List.filled(missingParents.length, '?').join(',');
+      for (final r in await local.rows(
+        'SELECT * FROM messages WHERE deleted_at IS NULL AND replaced_by IS NULL AND id IN ($placeholders)',
+        missingParents,
+      )) {
+        candidateMsgs[r['id'] as String] = r;
+      }
+    }
+    if (candidateMsgs.isNotEmpty) {
+      final allMsgIds = candidateMsgs.keys.toList();
+      final placeholders = List.filled(allMsgIds.length, '?').join(',');
+      final blocks = <String, List<Map<String, dynamic>>>{};
+      for (final b in await local.rows(
+        'SELECT * FROM message_blocks WHERE deleted_at IS NULL AND message_id IN ($placeholders)',
+        allMsgIds,
+      )) {
+        (blocks[b['message_id'] as String] ??= []).add(b);
+      }
+      for (final row in candidateMsgs.values) {
+        _collectMessageReferences(row, blocks[row['id']] ?? [], ids, paths);
+        if (matches()) return true;
+      }
+    }
+
+    for (final table in ['conversations', 'providers']) {
+      for (final row in await local.rows('SELECT * FROM $table')) {
+        _visitReferences(row, ids, paths);
+        if (matches()) return true;
+      }
+    }
+    for (final document in await local.external()) {
+      _visitReferences(document.payload, ids, paths);
+      if (matches()) return true;
+    }
+    return false;
   }
 
   /// Called at startup and once per transfer round, never by idle UI counts.
@@ -165,17 +265,17 @@ class LanMedia {
       }
     }
     if (candidates.isNotEmpty) {
-      await local.db.transaction(() async {
-        final references = await _activeReferences(
-          candidates.map((row) => row['media_id'] as String),
-        );
-        for (final row in candidates) {
-          if (!references.contains(row['media_id'])) {
-            await _remove(row);
-            removed++;
-          }
+      final references = await _activeReferences(
+        candidates.map((row) => row['media_id'] as String),
+      );
+      for (final row in candidates) {
+        final mediaId = row['media_id'] as String;
+        if (!references.contains(mediaId) &&
+            !await _hasLiveReferenceFallback(mediaId)) {
+          await _remove(row);
+          removed++;
         }
-      });
+      }
     }
     return removed;
   }

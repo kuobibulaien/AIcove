@@ -12,6 +12,7 @@ import 'package:aicove_flutter/src/core/database/database_provider.dart';
 import 'package:aicove_flutter/src/features/sync/data/cloud_local_store.dart';
 import 'package:aicove_flutter/src/core/database/repositories/message_projection_mapping_repository.dart';
 import 'package:aicove_flutter/src/features/auto_reply/data/background_message_reprocessor.dart';
+import 'package:aicove_flutter/src/features/auto_reply/data/auto_reply_claim_store.dart';
 import 'package:aicove_flutter/src/features/chat/conversation_providers.dart';
 import 'package:aicove_flutter/src/features/chat/domain/conversation.dart';
 import 'package:aicove_flutter/src/features/chat/services/chat_send_service.dart';
@@ -234,6 +235,104 @@ void main() {
       true,
     );
   }
+
+  test('foreground sweep respects a fresh delivery claim, then takes over', () async {
+    const triggerId = 'test';
+    final claims = AutoReplyClaimStore(database);
+    final now = DateTime.now();
+    final token = (await claims.tryClaim(triggerId: triggerId, claimedBy: 'worker'))!;
+    expect(await claims.beginDelivery(triggerId, token, messageId: _id), true);
+    container.read(chatSendServiceProvider);
+    await sweep();
+    expect(send.calls, 0);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getInt('local.bg_reprocess.attempts.$_id'), isNull);
+
+    await database.customStatement(
+      'UPDATE auto_reply_trigger_claims SET completed_at = ? WHERE trigger_id = ?',
+      [now.subtract(const Duration(minutes: 11)).millisecondsSinceEpoch, triggerId],
+    );
+    await sweep();
+    expect(send.calls, 1);
+    final row = await database.select(database.messages).getSingle();
+    expect(jsonDecode(row.rawPayload!)['bg_reprocessed'], true);
+  });
+
+  test('direct enrichment and a foreground sweep cannot process the same row', () async {
+    container.read(chatSendServiceProvider);
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    send.duringProcessing = () async {
+      entered.complete();
+      await release.future;
+    };
+    final row = await database.select(database.messages).getSingle();
+    final processing = container.read(backgroundMessageReprocessorProvider)
+        .reprocessMessage(row, skipClaimGuard: true);
+    await entered.future.timeout(const Duration(seconds: 5));
+    await sweep();
+    expect(send.calls, 1);
+    release.complete();
+    expect(await processing, true);
+    expect(await container.read(backgroundMessageReprocessorProvider)
+        .reprocessMessage(row, skipClaimGuard: true), false);
+    expect(send.calls, 1);
+  });
+
+  test('a timed-out third attempt cannot publish late or spend a fourth attempt', () async {
+    const key = 'local.bg_reprocess.attempts.$_id';
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(key, 2);
+    final row = await database.select(database.messages).getSingle();
+    container.read(chatSendServiceProvider);
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    send.duringProcessing = () async {
+      entered.complete();
+      await release.future;
+    };
+    final reprocessor = container.read(backgroundMessageReprocessorProvider);
+    final timed = reprocessor.reprocessMessage(
+      row, timeout: const Duration(milliseconds: 100), skipClaimGuard: true,
+    );
+    await entered.future.timeout(const Duration(seconds: 5));
+    expect(await timed, false);
+    expect(await database.select(database.messages).getSingle(), row);
+    expect(prefs.getInt(key), 3);
+    expect(await reprocessor.reprocessMessage(row, skipClaimGuard: true), false);
+    release.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(await database.select(database.messages).getSingle(), row);
+
+    expect(await reprocessor.reprocessMessage(row, skipClaimGuard: true), true);
+    expect(send.calls, 1);
+    expect(jsonDecode(
+      (await database.select(database.messages).getSingle()).rawPayload!,
+    )['bg_reprocessed'], true);
+  });
+
+  test('a warm window reloads an enriched anchor written by another container', () async {
+    final cache = container.read(conversationTimelineCacheProvider);
+    await cache.loadCachedMessages('c');
+    final other = ProviderContainer(overrides: [
+      databaseProvider.overrideWithValue(database),
+      backgroundReprocessDeviceIdProvider.overrideWith((_) async => 'phone'),
+      conversationsProvider.overrideWith(_Conversations.new),
+      appSettingsProvider.overrideWith(() => _Settings(false)),
+      chatSendServiceProvider.overrideWith(_Send.new),
+    ]);
+    addTearDown(other.dispose);
+    final row = await database.select(database.messages).getSingle();
+    final before = cache.peekWindow(conversationId: 'c', limit: 20)!
+        .messages.map((m) => m.displayText).join();
+    expect(await other.read(backgroundMessageReprocessorProvider)
+        .reprocessMessage(row, skipClaimGuard: true), true);
+    await sweep();
+    final after = cache.peekWindow(conversationId: 'c', limit: 20)!
+        .messages.map((m) => m.displayText).join();
+    expect(after, isNot(before));
+    expect(after, '正文抱抱你晚饭吃了吗');
+  });
 
   test('concurrent sweep reruns for a committed background arrival', () async {
     container.read(chatSendServiceProvider);

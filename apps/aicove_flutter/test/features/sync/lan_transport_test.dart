@@ -182,4 +182,146 @@ void main() {
       expect(lanAddress('172.32.0.1'), false);
     },
   );
+  test(
+    'prioritizeLanEndpoints puts private IPv4 ahead of link-local and deduplicates',
+    () {
+      final sorted = prioritizeLanEndpoints([
+        const LanEndpoint('169.254.1.2', 47231),
+        const LanEndpoint('192.168.1.5', 47231),
+        const LanEndpoint('169.254.3.4', 47231),
+        const LanEndpoint('192.168.1.5', 47231),
+        const LanEndpoint('10.0.0.8', 47231),
+      ]);
+      expect(
+        sorted.map((e) => e.host).toList(),
+        ['192.168.1.5', '10.0.0.8', '169.254.1.2', '169.254.3.4'],
+      );
+    },
+  );
+  test(
+    'endpoint fallback after timeout uses a fresh request_id and does not hit replay 403',
+    () async {
+      final aStore = LanPeerStore(LanMemoryCredentials(), loopback: true);
+      final bStore = LanPeerStore(LanMemoryCredentials(), loopback: true);
+      final a = LanTransport('a', aStore, (p, b) async => {'ok': true}, () {},
+          loopback: true, preferredPort: 0);
+      final b = LanTransport(
+        'b',
+        bStore,
+        (p, b) async => {'ok': true},
+        () {},
+        loopback: true,
+        preferredPort: 0,
+        dataRpcTimeout: const Duration(milliseconds: 150),
+      );
+      await a.start();
+      await b.start();
+      addTearDown(() async {
+        await a.stop();
+        await b.stop();
+      });
+      await b.pair(await a.invite('电脑'), '手机');
+      aStore.peers['b']!.approved = true;
+      bStore.peers['a']!.approved = true;
+
+      // 代理先把请求真实转发给 a（使 a 登记该 request_id 到防重放表），但延迟 300ms 返回，逼 b 超时切换备用地址。
+      var slowCalls = 0;
+      final slowProxy = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => slowProxy.close(force: true));
+      slowProxy.listen((req) async {
+        slowCalls++;
+        final body = await utf8.decoder.bind(req).join();
+        final forwardClient = HttpClient();
+        try {
+          final forwardReq = await forwardClient.postUrl(
+            LanEndpoint('127.0.0.1', a.port).uri('rpc'),
+          );
+          forwardReq.headers.contentType = ContentType.json;
+          forwardReq.write(body);
+          final forwardRes = await forwardReq.close();
+          final reply = await utf8.decoder.bind(forwardRes).join();
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          req.response.statusCode = forwardRes.statusCode;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(reply);
+          await req.response.close();
+        } finally {
+          forwardClient.close(force: true);
+        }
+      });
+
+      final peer = LanPeer.fromJson(
+        bStore.peers['a']!.toJson(),
+        loopback: true,
+      );
+      bStore.peers['a'] = peer;
+      peer.endpoints = [
+        LanEndpoint('127.0.0.1', slowProxy.port),
+        LanEndpoint('127.0.0.1', a.port),
+      ];
+      final res = await b.rpc(peer, {'method': 'manifest', 'after': ''});
+      expect(res['ok'], true);
+      expect(slowCalls, 1);
+    },
+  );
+  test(
+    'transient HTTP 429 retries with backoff and fresh request_id until success',
+    () async {
+      final aStore = LanPeerStore(LanMemoryCredentials(), loopback: true);
+      final bStore = LanPeerStore(LanMemoryCredentials(), loopback: true);
+      final a = LanTransport('a', aStore, (p, b) async => {'ok': true}, () {},
+          loopback: true, preferredPort: 0);
+      final b = LanTransport('b', bStore, (p, b) async => {'ok': true}, () {},
+          loopback: true, preferredPort: 0);
+      await a.start();
+      await b.start();
+      addTearDown(() async {
+        await a.stop();
+        await b.stop();
+      });
+      await b.pair(await a.invite('电脑'), '手机');
+      aStore.peers['b']!.approved = true;
+      bStore.peers['a']!.approved = true;
+
+      var attempts = 0;
+      final seenRequestIds = <String>{};
+      final proxy = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => proxy.close(force: true));
+      proxy.listen((req) async {
+        attempts++;
+        final rawBody = await utf8.decoder.bind(req).join();
+        final decoded = jsonDecode(rawBody) as Map<String, dynamic>;
+        seenRequestIds.add(decoded['request_id'] as String);
+        if (attempts <= 2) {
+          req.response.statusCode = HttpStatus.tooManyRequests;
+          req.response.headers.set(HttpHeaders.retryAfterHeader, '1');
+          await req.response.close();
+          return;
+        }
+        final forwardClient = HttpClient();
+        try {
+          final forwardReq = await forwardClient.postUrl(
+            LanEndpoint('127.0.0.1', a.port).uri('rpc'),
+          );
+          forwardReq.headers.contentType = ContentType.json;
+          forwardReq.write(rawBody);
+          final forwardRes = await forwardReq.close();
+          final reply = await utf8.decoder.bind(forwardRes).join();
+          req.response.statusCode = forwardRes.statusCode;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(reply);
+          await req.response.close();
+        } finally {
+          forwardClient.close(force: true);
+        }
+      });
+
+      final peer = bStore.peers['a']!;
+      peer.endpoints = [LanEndpoint('127.0.0.1', proxy.port)];
+      final res = await b.rpc(peer, {'method': 'manifest', 'after': ''});
+      expect(res['ok'], true);
+      expect(attempts, 3);
+      expect(seenRequestIds, hasLength(3));
+    },
+  );
 }

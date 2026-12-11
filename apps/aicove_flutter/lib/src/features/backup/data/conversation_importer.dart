@@ -111,12 +111,15 @@ class ConversationImporter {
       final conversations = convList.map((conv) {
         final id = conv['id'] as String;
         final lastTime = lastMessageTimeByConv[id];
+        final rawAvatar = conv['avatar_file'] as String?;
         return ConversationPreview(
           id: id,
           displayName: conv['display_name'] as String? ??
               conv['title'] as String? ??
               '未知',
-          avatarPath: conv['avatar_file'] as String?,
+          avatarPath: rawAvatar == null || rawAvatar.trim().isEmpty
+              ? null
+              : rawAvatar,
           messageCount: messageCountByConv[id] ?? 0,
           imageCount: imageCountByConv[id] ?? 0,
           audioCount: audioCountByConv[id] ?? 0,
@@ -211,7 +214,9 @@ class ConversationImporter {
           .map((c) {
             final source = Map<String, dynamic>.from(c as Map);
             validateTransferConversation(source, scopes);
-            return filterTransferConversation(source, scopes);
+            return _normalizeConversationFileFields(
+              filterTransferConversation(source, scopes),
+            );
           })
           .toList();
       if (selectedConvs.length != selectedConversationIds.length ||
@@ -634,6 +639,22 @@ class ConversationImporter {
     }
   }
 
+  Map<String, dynamic> _normalizeConversationFileFields(
+      Map<String, dynamic> conv) {
+    for (final key in [
+      'avatar_file',
+      'character_image_file',
+      'chat_background_image_file',
+    ]) {
+      if (!conv.containsKey(key)) continue;
+      final value = conv[key];
+      if (value is String && value.trim().isEmpty) {
+        conv[key] = null;
+      }
+    }
+    return conv;
+  }
+
   /// (注释已丢失)
   Future<String?> _copyImportedFile(
     Directory importDir,
@@ -641,9 +662,11 @@ class ConversationImporter {
     Directory targetDir,
     String baseName,
   ) async {
-    if (relativePath.startsWith('https://') ||
+    if (relativePath.trim().isEmpty ||
+        relativePath.startsWith('https://') ||
         relativePath.startsWith('http://') ||
-        relativePath.startsWith('assets/')) {
+        relativePath.startsWith('assets/') ||
+        isPortableDataImage(relativePath)) {
       return null;
     }
     final path = safeArchivePath(importDir, relativePath);

@@ -763,7 +763,7 @@ class _Credentials {
     final fishModel =
         binding?['modelId']?.toString() ??
         (fish?['visible_models'] as List?)?.first.toString() ??
-        's2.1-pro';
+        's3-pro-free';
     final aliyunKey =
         Platform.environment['DASHSCOPE_API_KEY'] ?? key(provider('aliyun'));
     return _Credentials(fishKey, deepseekKey, fishModel, voiceId, aliyunKey);

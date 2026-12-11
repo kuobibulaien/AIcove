@@ -506,8 +506,8 @@ void main() {
       final provider = await loadFish(
         fishStore(<String>[kFishAudioProviderBackfillMigrationId]),
       );
-      expect(provider.models, <String>['s2.1-pro-free']);
-      expect(provider.visibleModels, <String>['s2.1-pro-free']);
+      expect(provider.models, unorderedEquals(<String>['s3-pro-free', 's2.1-pro-free']));
+      expect(provider.visibleModels, <String>['s3-pro-free']);
 
       final prefs = await SharedPreferences.getInstance();
       final saved = jsonDecode(prefs.getString('aicove.ui_models.v1')!) as Map;
@@ -520,7 +520,32 @@ void main() {
         kFishAudioProviderBackfillMigrationId,
         kFishAudioFreeOnlyMigrationId,
       ]));
-      expect(provider.models, unorderedEquals(<String>['s2.1-pro-free', 's2.1-pro']));
+      expect(
+        provider.models,
+        unorderedEquals(<String>['s3-pro-free', 's2.1-pro-free', 's2.1-pro']),
+      );
+    });
+
+    test('swaps the visible free model to S3 and keeps the old id', () async {
+      final store = fishStore(<String>[
+        kFishAudioProviderBackfillMigrationId,
+        kFishAudioFreeOnlyMigrationId,
+      ]);
+      final fish = (store['providers'] as List).single as Map;
+      fish['models'] = <String>['s2-pro', 's2.1-pro-free'];
+      fish['visible_models'] = <String>['s2-pro', 's2.1-pro-free'];
+      final provider = await loadFish(store);
+      expect(provider.models, unorderedEquals(<String>['s3-pro-free', 's2-pro', 's2.1-pro-free']));
+      expect(provider.visibleModels, <String>['s2-pro', 's3-pro-free']);
+    });
+
+    test('does not re-add S3 after the user removed it', () async {
+      final provider = await loadFish(fishStore(<String>[
+        kFishAudioProviderBackfillMigrationId,
+        kFishAudioFreeOnlyMigrationId,
+        kFishAudioS3FreeMigrationId,
+      ]));
+      expect(provider.models, isNot(contains('s3-pro-free')));
     });
   });
 

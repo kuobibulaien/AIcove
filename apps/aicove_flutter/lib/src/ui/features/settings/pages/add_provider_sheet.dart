@@ -617,7 +617,7 @@ class _AddProviderSheetState extends ConsumerState<AddProviderSheet> {
   }
 }
 
-/// API 格式切换条：放得下时等分撑满，放不下时改为横向滚动。
+/// API 格式切换条：4 项以内且放得下时用分段滑块，否则换行平铺避免窄屏裁剪或手势冲突。
 class _FormatBar extends StatelessWidget {
   const _FormatBar({
     required this.value,
@@ -633,22 +633,35 @@ class _FormatBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final items = formats
-        .map((f) => MoeSegment(value: f, label: f.label))
-        .toList();
     return LayoutBuilder(
       builder: (context, constraints) {
-        final fits = constraints.maxWidth / formats.length >= _minItemWidth;
-        final bar = MoeSegmentedControl<ApiFormat>(
-          value: value,
-          segments: items,
-          expanded: fits,
-          onChanged: onChanged,
-        );
-        if (fits) return bar;
-        return SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: bar,
+        final fits =
+            formats.length <= 4 &&
+            constraints.maxWidth / formats.length >= _minItemWidth;
+        if (fits) {
+          return MoeSegmentedControl<ApiFormat>(
+            value: value,
+            segments: formats
+                .map((f) => MoeSegment(value: f, label: f.label))
+                .toList(),
+            onChanged: onChanged,
+          );
+        }
+        return SizedBox(
+          width: double.infinity,
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final format in formats)
+                MoeChoiceChip(
+                  size: MoeChoiceChipSize.sm,
+                  label: format.label,
+                  selected: format == value,
+                  onTap: () => onChanged(format),
+                ),
+            ],
+          ),
         );
       },
     );

@@ -25,7 +25,6 @@ void main() {
   Future<GlobalKey> pump(
     WidgetTester tester, {
     required TextEditingController controller,
-    required DateTime now,
     bool showKeyLink = true,
   }) async {
     tester.view.devicePixelRatio = 1;
@@ -61,7 +60,6 @@ void main() {
                   FishAudioProviderNotice(
                     keyController: controller,
                     showKeyLink: showKeyLink,
-                    now: now,
                   ),
                 ],
               ),
@@ -78,11 +76,7 @@ void main() {
   ) async {
     final controller = TextEditingController();
     addTearDown(controller.dispose);
-    final key = await pump(
-      tester,
-      controller: controller,
-      now: DateTime(2026, 10, 14),
-    );
+    final key = await pump(tester, controller: controller);
     expect(find.text('获取 API key'), findsOneWidget);
     expect(find.text(kFishAudioFreeNoticeText), findsOneWidget);
     if (capture) await _capture(tester, key, 'empty_key');
@@ -94,30 +88,20 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('free notice disappears from 2026-12-01', (tester) async {
+  testWidgets('free notice names the S3 free model and stays visible', (
+    tester,
+  ) async {
     final controller = TextEditingController();
     addTearDown(controller.dispose);
-    await pump(
-      tester,
-      controller: controller,
-      now: DateTime(2026, 11, 30, 23, 59),
-    );
-    expect(find.text(kFishAudioFreeNoticeText), findsOneWidget);
-
-    await pump(tester, controller: controller, now: DateTime(2026, 12, 1));
-    expect(find.text(kFishAudioFreeNoticeText), findsNothing);
-    expect(find.text('获取 API key'), findsOneWidget);
+    await pump(tester, controller: controller);
+    expect(find.textContaining('s3-pro-free'), findsOneWidget);
+    expect(find.textContaining('s2.1-pro-free'), findsNothing);
   });
 
   testWidgets('multi-key mode hides the link', (tester) async {
     final controller = TextEditingController();
     addTearDown(controller.dispose);
-    await pump(
-      tester,
-      controller: controller,
-      now: DateTime(2026, 10, 14),
-      showKeyLink: false,
-    );
+    await pump(tester, controller: controller, showKeyLink: false);
     expect(find.text('获取 API key'), findsNothing);
   });
 }
@@ -128,7 +112,7 @@ Future<void> _capture(WidgetTester tester, GlobalKey key, String name) =>
           key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
       final image = await boundary.toImage(pixelRatio: 2);
       final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      final file = File('../../scratch/fish-notice-20261014/$name.png');
+      final file = File('../../scratch/fish-notice-s3/$name.png');
       await file.parent.create(recursive: true);
       await file.writeAsBytes(bytes!.buffer.asUint8List());
       image.dispose();

@@ -13,6 +13,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/database/database.dart' as db;
 import '../../../core/database/database_provider.dart';
 import '../../../core/database/converters/database_converters.dart';
+import '../../../core/database/repositories/repositories.dart';
 import '../../../core/models/message_block.dart';
 import '../../../core/media/embedded_media_store.dart';
 import '../../../core/sync/cloud_local_write.dart';
@@ -553,6 +554,55 @@ class ChatHistoryStore {
             messages: shortWindowUpdates,
           );
     }
+  }
+
+  /// Stores the raw anchor, conversation summary and unread count together.
+  /// An existing anchor (including a tombstone) must never be inserted twice.
+  static Future<db.Message?> saveBackgroundMessage({
+    required db.AppDatabase database,
+    required String conversationId,
+    required Message message,
+    required String summary,
+    required Future<bool> Function() shouldCommit,
+  }) => database.transaction(() async {
+    final conversations = ConversationRepository(database);
+    final messages = MessageRepository(database);
+    if (!await shouldCommit()) return null;
+    final conversation = await conversations.getById(conversationId);
+    if (conversation == null || conversation.deletedAt != null) return null;
+    final existing = await messages.getById(message.id);
+    if (existing != null) {
+      return existing.conversationId == conversationId &&
+              existing.deletedAt == null && existing.replacedBy == null
+          ? existing
+          : null;
+    }
+    await messages.insert(MessageConverter.toCompanion(message, conversationId));
+    await conversations.updateSummary(
+      conversationId,
+      summary,
+      message.createdAt.millisecondsSinceEpoch,
+    );
+    await conversations.incrementUnread(conversationId);
+    return messages.getById(message.id);
+  });
+
+  /// Publish a newly persisted anchor without discarding unrelated drafts.
+  Future<void> publishBackgroundAnchor(db.Message row) async {
+    final cache = _ref.read(conversationTimelineCacheProvider);
+    if (!cache.isRawChangeInLoadedWindow(
+      row.conversationId,
+      row.id,
+      row.createdAt,
+    )) {
+      return;
+    }
+    await cache.replaceMessagesTransient(
+      conversationId: row.conversationId,
+      messages: _ref
+          .read(chatFrontendMessageProjectionServiceProvider)
+          .projectMessage(MessageConverter.fromDb(row)),
+    );
   }
 
   /// Publishes enrichment as one existing raw-message snapshot. The compare
