@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,10 +12,13 @@ import '../../../shared/animations/parallax_slide_page_route.dart';
 import '../../../shared/widgets/index.dart';
 import '../../../theme/tokens.dart';
 import 'lan_scan_page.dart';
+import 'log_viewer_page.dart' show LogViewerExportService, SaveLogFileCallback;
 import '../../../../features/sync/data/device_names.dart';
 
 class LanSyncPage extends ConsumerStatefulWidget {
-  const LanSyncPage({super.key});
+  const LanSyncPage({super.key, this.saveLogFile});
+
+  final SaveLogFileCallback? saveLogFile;
   @override
   ConsumerState<LanSyncPage> createState() => _LanSyncPageState();
 }
@@ -35,25 +40,73 @@ class _LanSyncPageState extends ConsumerState<LanSyncPage> {
   List<List<LanRevision>>? _cachedConflicts;
   Map<String, List<(LanRevision, List<String>)>>? _cachedByDevice;
 
-  Future<void> _run(Future<void> Function(LanSyncPort) operation) async {
+  Future<void> _run(
+    Future<void> Function(LanSyncPort) operation, {
+    bool offerDiagnosticsOnError = true,
+  }) async {
     if (_action) return;
     setState(() => _action = true);
+    var shouldExportDiagnostics = false;
     try {
       final port = await ref.read(lanSyncPortProvider.future);
       if (!await _saveName.flush()) return;
       await operation(port);
     } catch (e) {
       if (mounted) {
-        await showMeoTalkAlert(
-          context: context,
-          title: '操作未完成',
-          message: e is LanSyncFailure ? e.message : '操作未完成，请稍后重试',
-        );
+        final message = e is LanSyncFailure ? e.message : '操作未完成，请稍后重试';
+        if (offerDiagnosticsOnError) {
+          shouldExportDiagnostics =
+              await showMeoTalkConfirm(
+                context: context,
+                title: '操作未完成',
+                message: message,
+                hint: '可在两台设备上分别导出连接日志，放在一起比对网络配置。',
+                cancelText: '知道了',
+                confirmText: '导出连接日志',
+              ) ==
+              true;
+        } else {
+          await showMeoTalkAlert(
+            context: context,
+            title: '操作未完成',
+            message: message,
+          );
+        }
       }
     } finally {
       if (mounted) setState(() => _action = false);
     }
+    if (shouldExportDiagnostics && mounted) {
+      await _exportDiagnostics();
+    }
   }
+
+  Future<void> _exportDiagnostics() => _run(
+    (port) async {
+      final content = await port.buildConnectionDiagnostics();
+      final customSave = widget.saveLogFile;
+      final initialDirectory = customSave != null
+          ? null
+          : await LogViewerExportService.resolveInitialDirectory();
+      final result = await LogViewerExportService.exportTextFile(
+        content: content,
+        fileName: LogViewerExportService.buildLanDiagnosticFileName(
+          deviceName: port.state.name,
+        ),
+        dialogTitle: '导出局域网连接日志',
+        initialDirectory: initialDirectory,
+        // Test callbacks inspect the exported bytes without writing to host disk.
+        writeBytesInPicker: customSave != null
+            ? true
+            : (Platform.isAndroid || Platform.isIOS),
+        saveFile: customSave ?? FilePicker.platform.saveFile,
+      );
+      if (result != null && mounted) {
+        MoeToast.success(context, '已导出连接日志：${result.fileName}');
+      }
+    },
+    offerDiagnosticsOnError: false,
+  );
 
   Future<void> _image() => _run((port) async {
     final files = await FilePicker.platform.pickFiles(
@@ -276,6 +329,9 @@ class _LanSyncPageState extends ConsumerState<LanSyncPage> {
       );
     }
     final colors = context.moeColors;
+    final hasConnectionError =
+        state != null &&
+        (state.error != null || state.peers.any((peer) => peer.error != null));
     return MoeAutoSaveScope(
       controller: _saveName,
       child: MoePageScaffold(
@@ -541,6 +597,31 @@ class _LanSyncPageState extends ConsumerState<LanSyncPage> {
                         Text('${state.pendingFiles} 份附件等待传输'),
                       if (state.unavailableFiles > 0)
                         Text('${state.unavailableFiles} 份历史附件的原文件暂不可用'),
+                      if (hasConnectionError) ...[
+                        const SizedBox(height: 16),
+                        MoeContentSurface(
+                          padding: const EdgeInsets.all(14),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Text(
+                                '连不上另一台设备？请在两台设备上分别点下面按钮导出连接日志，放在一起就能看出哪里不一致。',
+                                style: TextStyle(color: colors.textSecondary),
+                              ),
+                              const SizedBox(height: 10),
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: MoeSecondaryButton(
+                                  label: '一键导出连接日志',
+                                  icon: Icons.download_outlined,
+                                  size: MoeSecondaryButtonSize.sm,
+                                  onPressed: _action ? null : _exportDiagnostics,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                       if (state.conflicts.isNotEmpty) ...[
                         const SizedBox(height: 20),
                         Text(
@@ -626,6 +707,23 @@ class _LanSyncPageState extends ConsumerState<LanSyncPage> {
                                   setState(() => _itemLimit += 30),
                             ),
                         ],
+                      ],
+                      if (!hasConnectionError) ...[
+                        const SizedBox(height: 20),
+                        Text(
+                          '连不上设备时，可在两台设备上分别导出连接日志进行比对。',
+                          style: TextStyle(color: colors.muted),
+                        ),
+                        const SizedBox(height: 8),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: MoeSecondaryButton(
+                            label: '一键导出连接日志',
+                            icon: Icons.download_outlined,
+                            size: MoeSecondaryButtonSize.sm,
+                            onPressed: _action ? null : _exportDiagnostics,
+                          ),
+                        ),
                       ],
                       const SizedBox(height: 20),
                       Text(

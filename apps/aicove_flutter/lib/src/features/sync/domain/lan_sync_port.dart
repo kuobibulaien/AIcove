@@ -63,6 +63,7 @@ abstract interface class LanSyncPort {
   Future<void> resolve(
     List<(LanRevision selected, List<String> previewHashes)> choices,
   );
+  Future<String> buildConnectionDiagnostics();
   Future<void> foreground(bool active);
   Future<void> close();
 }

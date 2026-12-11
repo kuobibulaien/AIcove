@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../../features/observability/token_usage_ledger.dart';
-import '../../../../shared/effects/smooth_clip.dart';
 import '../../../../shared/widgets/index.dart';
 import '../../../../theme/tokens.dart';
 import '../../widgets/model_row_tile.dart' show showModelPricingSheet;
@@ -771,17 +770,16 @@ class _BillingEntryTile extends StatelessWidget {
         ? formatCurrencyMicros(item.costMicros!, item.currency!)
         : '未设单价';
 
-    return GestureDetector(
-      onTap: onToggle,
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.all(12),
-        decoration: MoeG2Decoration(
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onToggle,
+        child: MoeContentSurface(
           radius: MoeSmoothRadii.sm,
-          color: colors.componentBackground,
-          border: Border.all(color: colors.borderLight, width: borderWidth),
-        ),
-        child: Column(
+          padding: const EdgeInsets.all(12),
+          border: BorderSide(color: colors.borderLight, width: borderWidth),
+          child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
@@ -855,14 +853,12 @@ class _BillingEntryTile extends StatelessWidget {
             ),
             if (expanded) ...[
               const SizedBox(height: 10),
-              Container(
+              SizedBox(
                 width: double.infinity,
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: colors.surface.withValues(alpha: 0.7),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Wrap(
+                child: MoeInsetSurface(
+                  radius: 8,
+                  padding: const EdgeInsets.all(10),
+                  child: Wrap(
                   spacing: 16,
                   runSpacing: 6,
                   children: [
@@ -898,12 +894,14 @@ class _BillingEntryTile extends StatelessWidget {
                         label: '耗时',
                         value: formatDurationLabel(item.entry.durationMs),
                       ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ],
           ],
         ),
+      ),
       ),
     );
   }

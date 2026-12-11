@@ -14,6 +14,7 @@ import 'package:aicove_flutter/src/features/settings/provider_detail/provider_de
 import 'package:aicove_flutter/src/ui/features/settings/pages/log_viewer_page.dart';
 import 'package:aicove_flutter/src/ui/features/settings/pages/model_list_page.dart';
 import 'package:aicove_flutter/src/ui/features/settings/pages/provider_detail_page.dart';
+import 'package:aicove_flutter/src/ui/shared/widgets/index.dart';
 import 'package:aicove_flutter/src/ui/theme/tokens.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -419,8 +420,17 @@ void main() {
         expect(find.text('估算'), findsOneWidget);
 
         // Expand detail row to inspect token breakdown
+        expect(find.byType(MoeContentSurface), findsWidgets);
         await tester.tap(find.text('纳西妲 · 日常聊天'));
         await tester.pumpAndSettle();
+        expect(find.byType(MoeInsetSurface), findsWidgets);
+        if (spec.width == 390.0 && !spec.dark) {
+          await savePngIfCapturing(
+            tester,
+            boundaryKey,
+            'preview_narrow_billing_details.png',
+          );
+        }
         expect(find.textContaining('6,800', findRichText: true), findsOneWidget);
         expect(find.textContaining('5,200', findRichText: true), findsOneWidget);
         expect(tester.takeException(), isNull);

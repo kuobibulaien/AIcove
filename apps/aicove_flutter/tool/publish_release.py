@@ -27,6 +27,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -252,7 +253,8 @@ class Release:
         app = self.test_src / APP_REL
         script = (f'tool/flutterw pub get >/dev/null 2>&1; '
                   f'tool/flutterw test --reporter json > "{self.work}/full-tests.jsonl"')
-        return subprocess.Popen(['bash', '-c', script], cwd=app,
+        env = {k: v for k, v in os.environ.items() if k != 'DEEPSEEK_API_KEY'}
+        return subprocess.Popen(['bash', '-c', script], cwd=app, env=env,
                                 stderr=open(self.work / 'test.log', 'w'))
 
     def finish_tests(self, process):

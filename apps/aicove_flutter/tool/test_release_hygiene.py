@@ -83,6 +83,11 @@ class ReleaseHygieneTest(unittest.TestCase):
             host = urlparse(self.dart_string_const(name)).hostname
             self.assertEqual(host, 'localhost', f'{name} host is {host}')
 
+    def test_publish_release_strips_deepseek_api_key_for_offline_tests(self):
+        publish_script = (APP_ROOT / 'tool/publish_release.py').read_text()
+        self.assertIn("if k != 'DEEPSEEK_API_KEY'", publish_script)
+        self.assertIn('env=env', publish_script)
+
 
 if __name__ == '__main__':
     unittest.main()

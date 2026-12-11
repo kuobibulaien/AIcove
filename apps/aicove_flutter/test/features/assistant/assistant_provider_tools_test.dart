@@ -58,14 +58,28 @@ class _Settings extends AppSettingsNotifier {
     required List<String> allModels,
     List<String>? visibleModels,
     List<String>? hiddenModels,
-  }) async => _edit(
-    providerId,
-    (p) => p.copyWith(
-      models: allModels,
-      visibleModels: visibleModels,
-      hiddenModels: hiddenModels,
-    ),
-  );
+    Map<String, ModelType>? selectedModelTypes,
+  }) async {
+    _edit(
+      providerId,
+      (p) => p.copyWith(
+        models: allModels,
+        visibleModels: visibleModels,
+        hiddenModels: hiddenModels,
+      ),
+    );
+    if (selectedModelTypes != null && selectedModelTypes.isNotEmpty) {
+      state = AsyncValue.data(
+        _now.copyWith(
+          modelTypes: {
+            ..._now.modelTypes,
+            for (final entry in selectedModelTypes.entries)
+              _now.buildModelRef(providerId, entry.key): entry.value.value,
+          },
+        ),
+      );
+    }
+  }
 
   @override
   Future<void> deleteProvider(String providerId) async {

@@ -168,9 +168,34 @@ void main() {
   test('来源失效或读取的摘要已被改动时拒绝保存', () async {
     final stale = args()..['expected_summary'] = '更早的摘要';
     expect((await call(stale))['error'], 'invalid');
-    messages = [
-      Message(id: 'm1', role: 'user', content: '原文已改', createdAt: now),
-    ];
+
+    final second = Message(
+      id: 'm2',
+      role: 'user',
+      content: '新话题消息',
+      createdAt: now,
+    );
+    messages = [...messages, second];
+    await store.saveAuto(
+      ContextSnapshot(
+        ownerId: 'a',
+        previousBoundaryId: 'm1',
+        allMessages: List.of(messages),
+        messages: [second],
+        previous: null,
+      ),
+      '旧自动摘要',
+    );
+    final modified = Message(
+      id: 'm2',
+      role: 'user',
+      content: '新话题消息已改',
+      createdAt: now,
+    );
+    messages = [messages.first, modified];
+    expect((await call({...args(), 'kind': 'auto'}))['error'], 'invalid');
+
+    messages = [modified];
     expect((await call(args()))['error'], 'invalid');
     expect(await journal.recent(), isEmpty);
   });

@@ -15,6 +15,7 @@ import '../domain/lan_contract.dart';
 import '../domain/lan_sync_port.dart';
 import 'cloud_document.dart';
 import 'cloud_local_store.dart';
+import 'lan_diagnostics.dart';
 import 'lan_discovery.dart';
 import 'lan_media.dart';
 import 'lan_repository.dart';
@@ -29,7 +30,7 @@ class LanService implements LanSyncPort {
     bool loopback = false,
     this.automatic = true,
     this.scheduleTimer = Timer.new,
-  }) {
+  }) : diagnostics = LanDiagnosticLogBuffer() {
     transport = LanTransport(
       repository.deviceId,
       peers,
@@ -38,10 +39,16 @@ class LanService implements LanSyncPort {
       loopback: loopback,
       recentChanges: true,
       onPeerAvailable: _peerAvailable,
+      diagnostics: diagnostics,
     );
     final discovery = this.discovery;
     if (discovery is LanDiscoveryLifecycle) {
       (discovery as LanDiscoveryLifecycle).onStopped = _recover;
+    }
+    if (discovery is LanDiscoveryDiagnostics) {
+      (discovery as LanDiscoveryDiagnostics).onDiagnostic = (message) {
+        diagnostics.record('discovery', message);
+      };
     }
     media = LanMedia(repository.local, repository.codec.media, transport.rpc);
   }
@@ -50,6 +57,7 @@ class LanService implements LanSyncPort {
   final LanDiscovery discovery;
   final bool automatic;
   final Timer Function(Duration, void Function()) scheduleTimer;
+  final LanDiagnosticLogBuffer diagnostics;
   late final LanTransport transport;
   late final LanMedia media;
   final _changes = StreamController<LanSyncState>.broadcast();
@@ -484,7 +492,11 @@ class LanService implements LanSyncPort {
             });
             _advertised = advertised;
             _notice = '两端连接同一 Wi-Fi 或热点，配对后自动保持连接';
-          } catch (_) {
+          } catch (error) {
+            diagnostics.record(
+              'discovery',
+              '启动自动发现失败 (${error.runtimeType}): $error',
+            );
             _recoveryNeeded = true;
             _notice = '自动发现暂不可用，仍可通过配对码连接；地址变化后需要重新配对';
           }
@@ -552,6 +564,9 @@ class LanService implements LanSyncPort {
       return;
     }
     if (active) _retryAttempts = 0;
+    if (_foreground != active) {
+      diagnostics.record('lifecycle', active ? '应用切回前台，恢复局域网监听' : '应用进入后台，按策略暂停监听');
+    }
     _foreground = active;
     await _reconcile();
   });
@@ -1593,6 +1608,45 @@ class LanService implements LanSyncPort {
         throw const LanSyncFailure('没有识别到配对二维码，请拍清晰些或粘贴配对码');
       }
     });
+  }
+
+  @override
+  Future<String> buildConnectionDiagnostics({
+    LanInterfaceEnumerator? interfaceEnumerator,
+    LanTcpProbe? tcpProbe,
+    DateTime? now,
+    String? operatingSystem,
+    Map<String, String>? environment,
+  }) {
+    final discoveryDiag = discovery is LanDiscoveryDiagnostics
+        ? discovery as LanDiscoveryDiagnostics
+        : null;
+    return buildLanConnectionDiagnosticReport(
+      deviceId: repository.deviceId,
+      deviceName: _name,
+      enabled: _enabled,
+      foreground: _foreground,
+      listening: transport.listening,
+      port: transport.port,
+      preferredPort: transport.preferredPort,
+      loopback: transport.loopback,
+      invitation: transport.invitation,
+      peers: peers.peers.values.toList(growable: false),
+      discoveryRunning: discovery.isRunning,
+      discoveryLastError: discoveryDiag?.lastError,
+      nearby: Map<String, List<LanEndpoint>>.unmodifiable({
+        for (final entry in _nearby.entries)
+          entry.key: List<LanEndpoint>.unmodifiable(entry.value),
+      }),
+      events: diagnostics.events,
+      serviceError: _error,
+      serviceNotice: _notice,
+      now: now,
+      operatingSystem: operatingSystem,
+      environment: environment,
+      interfaceEnumerator: interfaceEnumerator,
+      tcpProbe: tcpProbe,
+    );
   }
 
   @override

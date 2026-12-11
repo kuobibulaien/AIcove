@@ -200,6 +200,8 @@ void main() {
         instruction: '按顺序调用 step 执行步骤 1、2、3，一次只执行一个，完成后汇报口令。',
       );
       while (calls.isEmpty) {
+        final snap = await h.service.store.get(task.id);
+        if (snap != null && snap.status.isTerminal) break;
         await Future<void>.delayed(const Duration(milliseconds: 100));
       }
       final outcome = await h.service.steer(
@@ -248,7 +250,13 @@ void main() {
         },
         cancellation: cancellation,
       );
-      await started.future.timeout(const Duration(seconds: 60));
+      await Future.any<Object?>([
+        started.future,
+        call,
+      ]).timeout(const Duration(seconds: 60));
+      if (!started.isCompleted) {
+        await call;
+      }
       await Future<void>.delayed(const Duration(seconds: 1));
       final before = deltas;
       final watch = Stopwatch()..start();

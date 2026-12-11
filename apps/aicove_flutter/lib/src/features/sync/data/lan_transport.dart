@@ -8,6 +8,7 @@ import '../../../core/app_logger.dart';
 import '../../../core/storage/device_credential_storage.dart';
 import '../domain/lan_contract.dart';
 import 'lan_crypto.dart';
+import 'lan_diagnostics.dart';
 import 'lan_replay_guard.dart';
 
 const lanRequestLimit = 8 * 1024 * 1024;
@@ -244,7 +245,8 @@ class LanTransport {
     this.statusRpcTimeout = const Duration(seconds: 15),
     this.dataRpcTimeout = const Duration(seconds: 90),
     this.streamChunkTimeout = const Duration(seconds: 30),
-  });
+    LanDiagnosticLogBuffer? diagnostics,
+  }) : diagnostics = diagnostics ?? LanDiagnosticLogBuffer();
   final String deviceId;
   final LanPeerStore store;
   final LanRpcHandler handle;
@@ -256,6 +258,7 @@ class LanTransport {
   final Duration statusRpcTimeout;
   final Duration dataRpcTimeout;
   final Duration streamChunkTimeout;
+  final LanDiagnosticLogBuffer diagnostics;
   HttpServer? _server;
   HttpClient? _client;
   LanInvitation? invitation;
@@ -280,16 +283,23 @@ class LanTransport {
     _client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 5)
       ..findProxy = (_) => 'DIRECT';
+    diagnostics.record(
+      'listen',
+      '本地 HTTP 监听已启动，实际端口 ${server.port}（期望默认端口 ${preferredPort > 0 ? preferredPort : '随机'}）',
+    );
     server.listen(
       (request) {
         final operation = _serve(request);
         _activeRequests.add(operation);
         operation.whenComplete(() => _activeRequests.remove(operation));
       },
-      onError: (Object _) {},
+      onError: (Object error) {
+        diagnostics.record('listen', '本地 HTTP 监听异常 (${error.runtimeType})');
+      },
       onDone: () {
         // The OS may reclaim the socket in the background; start() rebinds.
         if (!identical(_server, server)) return;
+        diagnostics.record('listen', '本地 HTTP 监听套接字被系统关闭，等待重新绑定');
         _server = null;
         _client?.close(force: true);
         _client = null;
@@ -302,8 +312,11 @@ class LanTransport {
     if (preferredPort > 0) {
       try {
         return await HttpServer.bind(address, preferredPort);
-      } on SocketException {
-        /* Another instance holds the port; Bonjour still advertises ours. */
+      } on SocketException catch (e) {
+        diagnostics.record(
+          'listen',
+          '默认端口 $preferredPort 绑定失败，将改用系统分配端口 (${describeLanSocketError(e, stage: 'bind')})',
+        );
       }
     }
     return HttpServer.bind(address, 0);
@@ -318,6 +331,9 @@ class LanTransport {
     _client = null;
     await server?.close(force: true);
     await Future.wait(_activeRequests.toList());
+    if (server != null) {
+      diagnostics.record('listen', '本地 HTTP 监听已停止');
+    }
   }
 
   Future<List<LanEndpoint>> addresses() async {
@@ -361,11 +377,23 @@ class LanTransport {
     if (_client == null) throw const LanSyncFailure('请先开启局域网同步');
     final tried = <String>{};
     var alreadyPaired = false, found = false;
-    for (final group in [nearby.toList(), ...await _sweepGroups()]) {
+    final nearbyList = nearby.toList();
+    final sweepGroups = await _sweepGroups();
+    diagnostics.record(
+      'pin_sweep',
+      '开始 6 位数字配对探测：广播候选 ${nearbyList.length} 个，子网网段 ${sweepGroups.length} 组',
+    );
+    for (final group in [nearbyList, ...sweepGroups]) {
       final targets = group
           .where((e) => tried.add('${e.host}:${e.port}'))
           .toList();
       final hosts = await _pinHosts(targets);
+      if (hosts.isNotEmpty) {
+        diagnostics.record(
+          'pin_sweep',
+          '探测 ${targets.length} 个地址发现 ${hosts.length} 台显示数字码的设备 (${hosts.keys.join(', ')})',
+        );
+      }
       found |= hosts.isNotEmpty;
       for (final MapEntry(key: id, value: endpoints) in hosts.entries) {
         if (store.peers[id]?.approved == true) {
@@ -546,6 +574,11 @@ class LanTransport {
             : statusRpcTimeout;
     final offered = List<LanEndpoint>.of(peer.endpoints);
     final verified = peer._verifiedEndpoint;
+    final wasOnline = peer.online;
+    final totalWatch = Stopwatch()..start();
+    final opLabel = path == 'rpc' ? '${body['method'] ?? 'rpc'}' : path;
+    final endpointErrors = <String>[];
+    String? lastErrorType;
     bool preferred(LanEndpoint endpoint) =>
         endpoint.host == verified?.host && endpoint.port == verified?.port;
     // VPN advertisements may put unreachable virtual interfaces first on every
@@ -554,8 +587,13 @@ class LanTransport {
       ...offered.where(preferred),
       ...offered.where((endpoint) => !preferred(endpoint)),
     ]) {
-      if (!lanAddress(endpoint.host, loopback: loopback)) continue;
+      if (!lanAddress(endpoint.host, loopback: loopback)) {
+        endpointErrors.add('${endpoint.host}:${endpoint.port} 被非私网规则跳过');
+        continue;
+      }
       for (var attempt = 0; attempt < 3; attempt++) {
+        final attemptWatch = Stopwatch()..start();
+        var stage = 'seal';
         try {
           if (generation != _generation) {
             throw const LanSyncFailure('局域网同步已暂停');
@@ -573,6 +611,7 @@ class LanTransport {
           if (bytes.length > lanRequestLimit) {
             throw const LanSyncFailure('同步请求过大');
           }
+          stage = 'connect';
           final request = await client
               .postUrl(endpoint.uri(path))
               .timeout(const Duration(seconds: 6));
@@ -582,6 +621,7 @@ class LanTransport {
           request.headers.contentType = ContentType.json;
           request.contentLength = bytes.length;
           request.add(bytes);
+          stage = 'wait_response';
           final response = await request.close().timeout(rpcTimeout);
           if (response.statusCode != 200) {
             await response.drain<void>().timeout(const Duration(seconds: 3));
@@ -592,16 +632,27 @@ class LanTransport {
                 );
                 continue;
               }
+              diagnostics.record(
+                'outbound',
+                '连向 ${peer.id} ($opLabel) @ ${endpoint.host}:${endpoint.port} 返回 HTTP 429 重试耗尽',
+              );
               throw const LanSyncFailure('另一端正在处理大量同步请求，稍后自动重试');
             }
+            diagnostics.record(
+              'outbound',
+              '连向 ${peer.id} ($opLabel) @ ${endpoint.host}:${endpoint.port} 被对端返回 HTTP ${response.statusCode} 拒绝',
+            );
             throw const LanSyncFailure('另一端拒绝连接，请核对是否已确认或已取消配对');
           }
+          stage = 'read_stream';
+          final rawReply = await _readJson(
+            response,
+            chunkTimeout: streamChunkTimeout,
+          ).timeout(rpcTimeout);
+          stage = 'verify';
           final result = await LanCrypto.open(
             secret ?? peer.key,
-            await _readJson(
-              response,
-              chunkTimeout: streamChunkTimeout,
-            ).timeout(rpcTimeout),
+            rawReply,
             from: peer.id,
             to: deviceId,
             requestId: id,
@@ -613,21 +664,65 @@ class LanTransport {
           }
           peer._verifiedEndpoint = endpoint;
           if (result['error'] is String) {
+            diagnostics.record(
+              'outbound',
+              '对端 ${peer.id} ($opLabel) @ ${endpoint.host}:${endpoint.port} 返回业务错误：${result['error']}',
+            );
             throw LanSyncFailure(result['error'] as String);
           }
           peer.online = true;
           peer.error = null;
+          if (!wasOnline || path != 'rpc') {
+            diagnostics.record(
+              'outbound',
+              '连向 ${peer.id} ($opLabel) 经 ${endpoint.host}:${endpoint.port} 成功 (${totalWatch.elapsedMilliseconds}ms)',
+            );
+          }
           return result;
         } on LanSyncFailure {
           rethrow;
-        } on IOException {
+        } on IOException catch (e) {
+          attemptWatch.stop();
+          lastErrorType = e.runtimeType.toString();
+          final reason = describeLanSocketError(e, stage: stage);
+          endpointErrors.add('${endpoint.host}:${endpoint.port} $reason');
+          diagnostics.record(
+            'outbound',
+            '连向 ${peer.id} ($opLabel) @ ${endpoint.host}:${endpoint.port} 失败 (${attemptWatch.elapsedMilliseconds}ms): $reason',
+          );
           break; /* Try another local interface. */
-        } on TimeoutException {
+        } on TimeoutException catch (e) {
+          attemptWatch.stop();
+          lastErrorType = e.runtimeType.toString();
+          final reason = describeLanSocketError(e, stage: stage);
+          endpointErrors.add('${endpoint.host}:${endpoint.port} $reason');
+          diagnostics.record(
+            'outbound',
+            '连向 ${peer.id} ($opLabel) @ ${endpoint.host}:${endpoint.port} 超时 (${attemptWatch.elapsedMilliseconds}ms): $reason',
+          );
           break; /* Try another local interface. */
         }
       }
     }
+    totalWatch.stop();
     peer.online = false;
+    diagnostics.record(
+      'outbound',
+      '对 ${peer.id} ($opLabel) 全部 ${offered.length} 个候选地址不可达 (${totalWatch.elapsedMilliseconds}ms)${endpointErrors.isEmpty ? '' : '：${endpointErrors.join(' | ')}'}',
+    );
+    AppLogger.warning(
+      'LanSync',
+      'Peer unreachable across all endpoints',
+      metadata: {
+        'category': 'sync',
+        'event': 'lanConnect',
+        'entityId': peer.id,
+        'phase': opLabel,
+        'result': 'failed',
+        'errorType': lastErrorType ?? 'Unreachable',
+        'elapsedMs': totalWatch.elapsedMilliseconds,
+      },
+    );
     throw const LanSyncFailure('设备暂不可达，请保持两端应用打开并连接同一 Wi-Fi 或热点');
   }
 
@@ -635,23 +730,28 @@ class LanTransport {
     _active++;
     final generation = _generation;
     LanPeer? availablePeer;
-    String? secret, from, id;
+    String? secret, from, id, rejectReason;
+    final remoteIp = request.connectionInfo?.remoteAddress.address ?? 'unknown';
     try {
-      if (_server == null ||
-          !lanAddress(
-            request.connectionInfo?.remoteAddress.address ?? '',
-            loopback: loopback,
-          )) {
+      if (_server == null || !lanAddress(remoteIp, loopback: loopback)) {
+        rejectReason = '来源地址不是受允许的私网地址 ($remoteIp)';
         throw const LanSyncFailure('连接不可用');
       }
       if (_active > 8 || _replay.atCapacity) {
+        diagnostics.record(
+          'inbound',
+          '对来自 $remoteIp 的 ${request.method} ${request.uri.path} 返回 429 (并发=$_active, 防重放满=${_replay.atCapacity})',
+        );
         request.response.statusCode = HttpStatus.tooManyRequests;
         request.response.headers.set(HttpHeaders.retryAfterHeader, '1');
         return;
       }
       if (request.method == 'GET' && request.uri.path == '/lan/v1/hello') {
         // Only answers while a numeric code is shown, so idle devices stay quiet.
-        if (invitation?.pinOpen != true) throw const LanSyncFailure('连接不可用');
+        if (invitation?.pinOpen != true) {
+          rejectReason = '未开启 6 位数字配对码或已锁定，拒绝 /hello 探测';
+          throw const LanSyncFailure('连接不可用');
+        }
         request.response.headers.contentType = ContentType.json;
         request.response.write(
           jsonEncode({'id': deviceId, 'protocol': lanProtocolVersion}),
@@ -665,6 +765,8 @@ class LanTransport {
             '/lan/v1/pin',
           }.contains(request.uri.path) ||
           request.contentLength > lanRequestLimit) {
+        rejectReason =
+            '请求方法/路径/体积不合规 (${request.method} ${request.uri.path}, len=${request.contentLength})';
         throw const LanSyncFailure('连接不可用');
       }
       final envelope = await _readJson(
@@ -678,6 +780,7 @@ class LanTransport {
           id.length > 100 ||
           id.isEmpty ||
           from == deviceId) {
+        rejectReason = '请求信封中的设备编号无效 (from=$from)';
         throw const LanSyncFailure('设备编号无效');
       }
       final invite = invitation;
@@ -689,11 +792,21 @@ class LanTransport {
             !invite.expires.isAfter(DateTime.now()) ||
             (isPin && !invite.pinOpen) ||
             peer?.approved == true) {
+          rejectReason = invite == null
+              ? '当前未生成配对邀请'
+              : !invite.expires.isAfter(DateTime.now())
+              ? '配对邀请已过期'
+              : (isPin && !invite.pinOpen)
+              ? '6 位数字配对口未开放或已超次数'
+              : '设备 $from 已在已配对列表中';
           throw const LanSyncFailure('邀请不可用');
         }
         secret = isPin ? invite.pinKey! : invite.key;
       } else {
-        if (peer == null) throw const LanSyncFailure('尚未配对');
+        if (peer == null) {
+          rejectReason = '本机未保存设备 $from 的配对记录（可能已被本机取消配对）';
+          throw const LanSyncFailure('尚未配对');
+        }
         secret = peer.key;
       }
       final Map<String, dynamic> body;
@@ -705,7 +818,8 @@ class LanTransport {
           to: deviceId,
           requestId: id,
         );
-      } on LanSyncFailure {
+      } on LanSyncFailure catch (e) {
+        rejectReason = '来自 $from 的加密认证失败（密钥不匹配或请求字段异常：${e.message}）';
         // A wrong guess burns one of the few attempts a six-digit code allows.
         if (isPin && identical(invitation, invite)) {
           invite!.pinFailures++;
@@ -714,7 +828,10 @@ class LanTransport {
         rethrow;
       }
       final replayId = '$from/$id';
-      if (!_replay.accept(replayId)) throw const LanSyncFailure('重复连接请求');
+      if (!_replay.accept(replayId)) {
+        rejectReason = '来自 $from 的请求触发防重放拦截 (request_id=$id)';
+        throw const LanSyncFailure('重复连接请求');
+      }
       Map<String, dynamic> result;
       if (isPair) {
         final name = body['name'] as String;
@@ -806,7 +923,10 @@ class LanTransport {
             'context_memory_sync': 1,
           };
         } else {
-          if (!peer!.approved) throw const LanSyncFailure('请先在另一端确认配对');
+          if (!peer!.approved) {
+            rejectReason = '设备 $from 尚未在本机确认配对';
+            throw const LanSyncFailure('请先在另一端确认配对');
+          }
           try {
             result = await handle(peer, body);
           } on LanSyncFailure catch (error) {
@@ -852,8 +972,12 @@ class LanTransport {
           ),
         ),
       );
-    } catch (_) {
+    } catch (error) {
       // Authentication failures do not reveal whether a device or record exists.
+      diagnostics.record(
+        'inbound',
+        '对来自 $remoteIp 的 ${request.method} ${request.uri.path} 返回 403：${rejectReason ?? (error is LanSyncFailure ? error.message : error.runtimeType.toString())}',
+      );
       availablePeer = null;
       request.response.statusCode = HttpStatus.forbidden;
     } finally {

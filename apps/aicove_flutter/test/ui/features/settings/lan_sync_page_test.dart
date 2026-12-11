@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -11,14 +13,22 @@ import 'package:aicove_flutter/src/features/sync/domain/lan_sync_port.dart';
 import 'package:aicove_flutter/src/features/sync/data/lan_transport.dart';
 import 'package:aicove_flutter/src/features/sync/providers/lan_sync_provider.dart';
 import 'package:aicove_flutter/src/ui/features/settings/pages/lan_sync_page.dart';
+import 'package:aicove_flutter/src/ui/features/settings/pages/log_viewer_page.dart'
+    show SaveLogFileCallback;
 import 'package:aicove_flutter/src/ui/theme/tokens.dart';
 import 'package:aicove_flutter/src/ui/theme/skin_provider.dart';
 import 'package:aicove_flutter/src/ui/theme/skins/moetalk_skin.dart';
 
 class PreviewLanPort implements LanSyncPort {
-  PreviewLanPort(this.state);
+  PreviewLanPort(
+    this.state, {
+    this.diagnosticReport = 'AIcove 局域网同步连接诊断报告\n测试报告正文',
+    this.syncError,
+  });
   @override
   LanSyncState state;
+  final String diagnosticReport;
+  final Object? syncError;
   final _changes = StreamController<LanSyncState>.broadcast();
   final actions = <String>[];
   @override
@@ -62,6 +72,13 @@ class PreviewLanPort implements LanSyncPort {
   @override
   Future<void> synchronize() async {
     actions.add('sync');
+    if (syncError != null) throw syncError!;
+  }
+
+  @override
+  Future<String> buildConnectionDiagnostics() async {
+    actions.add('diagnostics');
+    return diagnosticReport;
   }
 
   @override
@@ -84,6 +101,7 @@ void main() {
     PreviewLanPort port,
     double width, {
     GlobalKey? boundary,
+    SaveLogFileCallback? saveLogFile,
   }) async {
     tester.view.physicalSize = Size(width, 980);
     tester.view.devicePixelRatio = 1;
@@ -92,6 +110,7 @@ void main() {
     addTearDown(port.close);
     await tester.pumpWidget(
       ProviderScope(
+        key: ValueKey(port),
         overrides: [
           lanSyncPortProvider.overrideWith((ref) async => port),
           lanSyncStateProvider.overrideWith((ref) async* {
@@ -106,7 +125,10 @@ void main() {
               fontFamily: capture ? 'Preview' : null,
               extensions: [MoeColors.light()],
             ),
-            home: RepaintBoundary(key: boundary, child: const LanSyncPage()),
+            home: RepaintBoundary(
+              key: boundary,
+              child: LanSyncPage(saveLogFile: saveLogFile),
+            ),
           ),
         ),
       ),
@@ -341,6 +363,155 @@ void main() {
       find.byType(LinearProgressIndicator),
     );
     expect(bar.value, closeTo(0.6, 0.001));
+    expect(tester.takeException(), isNull);
+  });
+  testWidgets(
+    'shows one-tap connection log export on error and in waiting state, plus from error dialog',
+    (tester) async {
+      String? exportedName;
+      Uint8List? exportedBytes;
+      Future<String?> fakeSave({
+        String? dialogTitle,
+        String? fileName,
+        String? initialDirectory,
+        FileType type = FileType.any,
+        List<String>? allowedExtensions,
+        Uint8List? bytes,
+        bool lockParentWindow = false,
+      }) async {
+        exportedName = fileName;
+        exportedBytes = bytes;
+        return '/tmp/$fileName';
+      }
+
+      // 1) Error state on unreachable device shows troubleshooting card.
+      final errorPort = PreviewLanPort(
+        const LanSyncState(
+          enabled: true,
+          name: '我的Mac',
+          peers: [
+            LanPeerView(
+              'phone',
+              '一加手机',
+              error: '设备暂不可达，请保持两端应用打开并连接同一 Wi-Fi 或热点',
+            ),
+          ],
+        ),
+        diagnosticReport: 'AIcove 局域网同步连接诊断报告\n本机名称: 我的Mac',
+      );
+      await mount(tester, errorPort, 390, saveLogFile: fakeSave);
+      expect(find.text('一键导出连接日志'), findsOneWidget);
+      await tester.ensureVisible(find.text('一键导出连接日志'));
+      await tester.tap(find.text('一键导出连接日志'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 3));
+      expect(errorPort.actions, contains('diagnostics'));
+      expect(exportedName, startsWith('aicove_lan_diag_我的Mac_'));
+      expect(utf8.decode(exportedBytes!), contains('本机名称: 我的Mac'));
+      expect(tester.takeException(), isNull);
+
+      // 2) Waiting device without error still offers export and dialog offers export on failure.
+      exportedName = null;
+      exportedBytes = null;
+      final waitingPort = PreviewLanPort(
+        const LanSyncState(
+          enabled: true,
+          name: '一加手机',
+          peers: [LanPeerView('mac', '我的Mac')],
+        ),
+        diagnosticReport: 'AIcove 局域网同步连接诊断报告\n本机名称: 一加手机',
+        syncError: const LanSyncFailure('设备暂不可达，请保持两端应用打开并连接同一 Wi-Fi 或热点'),
+      );
+      await mount(tester, waitingPort, 390, saveLogFile: fakeSave);
+      expect(find.text('一键导出连接日志'), findsOneWidget);
+      await tester.ensureVisible(find.text('立即同步'));
+      await tester.tap(find.text('立即同步'));
+      await tester.pumpAndSettle();
+      expect(find.text('导出连接日志'), findsOneWidget);
+      await tester.tap(find.text('导出连接日志'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 3));
+      expect(waitingPort.actions, contains('diagnostics'));
+      expect(exportedName, startsWith('aicove_lan_diag_一加手机_'));
+      expect(utf8.decode(exportedBytes!), contains('本机名称: 一加手机'));
+      expect(tester.takeException(), isNull);
+    },
+  );
+  Future<void> loadPreviewFonts(WidgetTester tester) async {
+    await tester.runAsync(() async {
+      final loader = FontLoader('Preview')
+        ..addFont(
+          File(
+            '/System/Library/Fonts/STHeiti Medium.ttc',
+          ).readAsBytes().then(ByteData.sublistView),
+        );
+      await loader.load();
+      final icons = FontLoader('MaterialIcons')
+        ..addFont(
+          File(
+            '${Platform.environment['HOME']}/dev-sdks/flutter-3.44.6/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
+          ).readAsBytes().then(ByteData.sublistView),
+        );
+      await icons.load();
+    });
+  }
+
+  Future<void> writePreviewPng(
+    WidgetTester tester,
+    GlobalKey key,
+    String fileName,
+  ) async {
+    final outDir =
+        Platform.environment['PREVIEW_OUT_DIR'] ??
+        '../../.codex-temp/lan-sync/previews';
+    await tester.runAsync(() async {
+      final boundary =
+          key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+      final image = await boundary.toImage(pixelRatio: 2);
+      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+      final dir = Directory(outDir)..createSync(recursive: true);
+      await File('${dir.path}/$fileName').writeAsBytes(bytes!.buffer.asUint8List());
+      image.dispose();
+    });
+  }
+
+  testWidgets('LAN diagnostics source rendered previews', (tester) async {
+    if (!capture) return;
+    await loadPreviewFonts(tester);
+    final errorKey = GlobalKey();
+    final errorPort = PreviewLanPort(
+      const LanSyncState(
+        enabled: true,
+        name: '我的电脑',
+        peers: [
+          LanPeerView(
+            'phone',
+            '一加 13T',
+            online: false,
+            error: '设备暂不可达，请保持两端应用打开并连接同一 Wi-Fi 或热点',
+          ),
+        ],
+      ),
+    );
+    await mount(tester, errorPort, 390, boundary: errorKey);
+    await tester.ensureVisible(find.text('一键导出连接日志'));
+    await tester.pumpAndSettle();
+    await writePreviewPng(tester, errorKey, 'lan-diag-error-390.png');
+    expect(tester.takeException(), isNull);
+
+    final waitingKey = GlobalKey();
+    final waitingPort = PreviewLanPort(
+      const LanSyncState(
+        enabled: true,
+        name: '一加 13T',
+        invitation: 'aicove-lan://pair?v=1&data=e30',
+        pin: '048213',
+      ),
+    );
+    await mount(tester, waitingPort, 390, boundary: waitingKey);
+    await tester.ensureVisible(find.text('一键导出连接日志'));
+    await tester.pumpAndSettle();
+    await writePreviewPng(tester, waitingKey, 'lan-diag-waiting-390.png');
     expect(tester.takeException(), isNull);
   });
   for (final width in [360.0, 1040.0]) {

@@ -16,7 +16,13 @@ abstract interface class LanDiscoveryLifecycle {
   set onStopped(void Function()? callback);
 }
 
-class BonjourLanDiscovery implements LanDiscovery, LanDiscoveryLifecycle {
+abstract interface class LanDiscoveryDiagnostics {
+  String? get lastError;
+  set onDiagnostic(void Function(String message)? callback);
+}
+
+class BonjourLanDiscovery
+    implements LanDiscovery, LanDiscoveryLifecycle, LanDiscoveryDiagnostics {
   // The native registration deadline is 5 seconds. Also bound the Dart wait
   // so a lost platform reply still releases the partially registered action.
   static const _startTimeout = Duration(seconds: 6);
@@ -27,6 +33,11 @@ class BonjourLanDiscovery implements LanDiscovery, LanDiscoveryLifecycle {
   bool _running = false;
   @override
   void Function()? onStopped;
+  @override
+  void Function(String message)? onDiagnostic;
+  String? _lastError;
+  @override
+  String? get lastError => _lastError;
   @override
   bool get isRunning => _running;
   int _generation = 0;
@@ -69,9 +80,10 @@ class BonjourLanDiscovery implements LanDiscovery, LanDiscoveryLifecycle {
     _discovery = discovery;
     var started = false;
     var notified = false;
-    void stopped() {
+    void stopped([String reason = 'stopped']) {
       if (generation != _generation) return;
       _running = false;
+      onDiagnostic?.call('自动发现（Bonjour/mDNS）已停止：$reason');
       // Startup failures belong to start()'s caller, not its recovery loop.
       if (!started || notified) return;
       notified = true;
@@ -82,12 +94,13 @@ class BonjourLanDiscovery implements LanDiscovery, LanDiscoveryLifecycle {
       await broadcast.initialize();
       if (generation != _generation) return;
       _running = true;
+      _lastError = null;
       _broadcastEvents = broadcast.eventStream!.listen(
         (event) {
-          if (event is BonsoirBroadcastStoppedEvent) stopped();
+          if (event is BonsoirBroadcastStoppedEvent) stopped('广播服务已停止');
         },
-        onError: (Object _) => stopped(),
-        onDone: stopped,
+        onError: (Object error) => stopped('广播事件异常 (${error.runtimeType})'),
+        onDone: () => stopped('广播事件流结束'),
       );
       await broadcast.start().timeout(_startTimeout);
       await discovery.initialize();
@@ -95,7 +108,7 @@ class BonjourLanDiscovery implements LanDiscovery, LanDiscoveryLifecycle {
       _events = discovery.eventStream!.listen(
         (event) {
           if (generation != _generation) return;
-          if (event is BonsoirDiscoveryStoppedEvent) stopped();
+          if (event is BonsoirDiscoveryStoppedEvent) stopped('扫描发现已停止');
           if (event is BonsoirDiscoveryServiceFoundEvent) {
             event.service.resolve(discovery.serviceResolver);
           }
@@ -114,16 +127,24 @@ class BonjourLanDiscovery implements LanDiscovery, LanDiscoveryLifecycle {
                 .where(lanAddress)
                 .map((host) => LanEndpoint(host, service.port))
                 .toList();
-            if (endpoints.isNotEmpty) found(id, endpoints);
+            if (endpoints.isNotEmpty) {
+              onDiagnostic?.call(
+                '广播发现设备 $id -> ${endpoints.map((e) => '${e.host}:${e.port}').join(', ')}',
+              );
+              found(id, endpoints);
+            }
           }
         },
-        onError: (Object _) => stopped(),
-        onDone: stopped,
+        onError: (Object error) => stopped('发现事件异常 (${error.runtimeType})'),
+        onDone: () => stopped('发现事件流结束'),
       );
       await discovery.start();
       if (!_running) throw StateError('Bonjour stopped during startup');
       started = true;
-    } catch (_) {
+      onDiagnostic?.call('自动发现（Bonjour/mDNS）已就绪，监听端口 $port');
+    } catch (error) {
+      _lastError = '${error.runtimeType}: $error';
+      onDiagnostic?.call('自动发现（Bonjour/mDNS）启动失败：${error.runtimeType}');
       await _stop();
       rethrow;
     }

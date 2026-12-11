@@ -69,15 +69,31 @@ class LogViewerExportService {
     return buffer.toString().trim();
   }
 
-  static String buildDefaultFileName({DateTime? now}) {
-    final time = now ?? DateTime.now();
+  static String _formatTimestampForFileName(DateTime time) {
     final yyyy = time.year.toString().padLeft(4, '0');
     final mm = time.month.toString().padLeft(2, '0');
     final dd = time.day.toString().padLeft(2, '0');
     final hh = time.hour.toString().padLeft(2, '0');
     final min = time.minute.toString().padLeft(2, '0');
     final ss = time.second.toString().padLeft(2, '0');
-    return 'aicove_logs_$yyyy$mm${dd}_$hh$min$ss.txt';
+    return '$yyyy$mm${dd}_$hh$min$ss';
+  }
+
+  static String buildDefaultFileName({DateTime? now}) {
+    final stamp = _formatTimestampForFileName(now ?? DateTime.now());
+    return 'aicove_logs_$stamp.txt';
+  }
+
+  static String buildLanDiagnosticFileName({String? deviceName, DateTime? now}) {
+    final stamp = _formatTimestampForFileName(now ?? DateTime.now());
+    final cleaned = (deviceName ?? '')
+        .replaceAll(RegExp(r'[\\/:*?"<>|\s]+'), '_')
+        .replaceAll(RegExp(r'^_+|_+$'), '');
+    if (cleaned.isEmpty) {
+      return 'aicove_lan_diag_$stamp.txt';
+    }
+    final shortName = cleaned.length > 20 ? cleaned.substring(0, 20) : cleaned;
+    return 'aicove_lan_diag_${shortName}_$stamp.txt';
   }
 
   static Future<String?> resolveInitialDirectory() async {
@@ -104,24 +120,24 @@ class LogViewerExportService {
     return documentsDir.path;
   }
 
-  static Future<LogExportResult?> exportEntries({
-    required List<UnifiedLogEntry> entries,
+  static Future<LogExportResult?> exportTextFile({
+    required String content,
+    required String fileName,
     required SaveLogFileCallback saveFile,
-    DateTime? now,
+    String dialogTitle = '导出日志文件',
+    int entryCount = 1,
     String? initialDirectory,
     bool? writeBytesInPicker,
     Future<void> Function(String path, Uint8List bytes)? writeFileBytes,
   }) async {
-    if (entries.isEmpty) return null;
+    if (content.isEmpty) return null;
 
-    final content = buildExportContent(entries);
     final bytes = Uint8List.fromList(utf8.encode(content));
-    final fileName = buildDefaultFileName(now: now);
     final pickerHandlesWrite =
         writeBytesInPicker ?? (Platform.isAndroid || Platform.isIOS);
 
     final savedPath = await saveFile(
-      dialogTitle: '导出日志文件',
+      dialogTitle: dialogTitle,
       fileName: fileName,
       initialDirectory: initialDirectory,
       type: FileType.custom,
@@ -147,7 +163,29 @@ class LogViewerExportService {
     return LogExportResult(
       fileName: fileName,
       savedPath: normalizedPath,
+      entryCount: entryCount,
+    );
+  }
+
+  static Future<LogExportResult?> exportEntries({
+    required List<UnifiedLogEntry> entries,
+    required SaveLogFileCallback saveFile,
+    DateTime? now,
+    String? initialDirectory,
+    bool? writeBytesInPicker,
+    Future<void> Function(String path, Uint8List bytes)? writeFileBytes,
+  }) async {
+    if (entries.isEmpty) return null;
+
+    return exportTextFile(
+      content: buildExportContent(entries),
+      fileName: buildDefaultFileName(now: now),
+      saveFile: saveFile,
+      dialogTitle: '导出日志文件',
       entryCount: entries.length,
+      initialDirectory: initialDirectory,
+      writeBytesInPicker: writeBytesInPicker,
+      writeFileBytes: writeFileBytes,
     );
   }
 }
