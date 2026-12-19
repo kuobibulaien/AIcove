@@ -519,6 +519,7 @@ class ChatFrontendMessageProjectionService {
       case 'image':
         final localPath = op.localPath?.trim();
         if ((localPath == null || localPath.isEmpty) &&
+            (op.url?.trim().isEmpty ?? true) &&
             op.versions.isEmpty && op.status != BlockStatus.error) {
           return null;
         }
@@ -529,7 +530,7 @@ class ChatFrontendMessageProjectionService {
           localPath: op.versions.isEmpty
               ? localPath : op.versions[op.activeVersionIndex].localPath,
           url: op.versions.isEmpty
-              ? null : op.versions[op.activeVersionIndex].url,
+              ? op.url : op.versions[op.activeVersionIndex].url,
           base64: op.versions.isEmpty
               ? null : op.versions[op.activeVersionIndex].base64,
           width: op.width, height: op.height,

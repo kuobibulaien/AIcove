@@ -4,14 +4,15 @@ import 'package:aicove_agent_kernel/aicove_agent_kernel.dart' show ToolEffect;
 import 'package:http/http.dart' as http;
 
 import '../../agent_context/domain/silly_tavern_preset.dart';
+import '../../agent_context/domain/silly_tavern_preset_parser.dart';
 import '../../agent_context/domain/tavern_compatibility_port.dart';
 import '../../plugins/domain/handlers/ai_tool.dart';
 import 'assistant_cards.dart';
 import 'assistant_review.dart';
 import 'assistant_tool_group.dart';
 
-/// The size limit the preset page uses for imported JSON.
-const kAssistantImportBytes = 2 * 1024 * 1024;
+/// 与酒馆预设解析器与分块同步通道（128 MiB）对齐的统一导入上限。
+const kAssistantImportBytes = SillyTavernPresetParser.maxSourceBytes;
 
 /// Downloads a text resource of at most [kAssistantImportBytes], within a
 /// minute in all.
@@ -40,19 +41,14 @@ Future<String> _download(http.Client client, Uri uri) async {
     throw FormatException('下载失败：HTTP ${response.statusCode}');
   }
   if ((response.contentLength ?? 0) > kAssistantImportBytes) {
-    throw const FormatException('文件超过 2 MB，没有导入');
+    throw const FormatException('文件超过 128 MB，没有导入');
   }
-  // Counted while streaming, so an oversized body is never held whole.
-  final bytes = <int>[];
-  await for (final chunk in response.stream.timeout(
-    const Duration(seconds: 30),
-  )) {
-    bytes.addAll(chunk);
-    if (bytes.length > kAssistantImportBytes) {
-      throw const FormatException('文件超过 2 MB，没有导入');
-    }
-  }
-  return utf8.decode(bytes);
+  // Counted while streaming via BytesBuilder, so an oversized body is never held whole.
+  return SillyTavernPresetParser.decodeBoundedByteStream(
+    response.stream.timeout(const Duration(seconds: 30)),
+    maxBytes: kAssistantImportBytes,
+    tooLargeMessage: '文件超过 128 MB，没有导入',
+  );
 }
 
 /// Tavern presets beyond switching items on and off (ADR0073 full access,
@@ -231,7 +227,7 @@ class AssistantPresetTools extends AssistantToolGroup {
     final url = '${args['url'] ?? ''}'.trim();
     if (text.isNotEmpty) {
       if (utf8.encode(text).length > kAssistantImportBytes) {
-        throw const FormatException('内容超过 2 MB');
+        throw const FormatException('内容超过 128 MB');
       }
       return text;
     }

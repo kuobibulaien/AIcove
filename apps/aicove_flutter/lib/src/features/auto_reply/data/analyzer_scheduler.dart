@@ -20,6 +20,7 @@ import '../../chat/chat_providers.dart';
 import '../../chat/conversation_providers.dart';
 import '../../observability/model_request_ledger.dart';
 import '../../chat/domain/conversation.dart';
+import '../../chat/domain/message.dart';
 import '../../chat/services/chat_history_store.dart';
 import '../../settings/app_settings.dart';
 import 'auto_reply_claim_store.dart';
@@ -45,7 +46,10 @@ class AnalyzerScheduler {
         .listen(
           (conversationId) => unawaited(_onConversationIdle(conversationId)),
         );
-    _ref.onDispose(() => unawaited(idleSubscription.cancel()));
+    _ref.onDispose(() {
+      _disposed = true;
+      unawaited(idleSubscription.cancel());
+    });
   }
 
   final Ref _ref;
@@ -103,6 +107,52 @@ class AnalyzerScheduler {
     );
   }
 
+  Future<bool> _isUserTurnCompletedForProactive(
+    Message? lastUserMsg,
+    ConversationProactiveState state,
+  ) async {
+    if (_disposed) return false;
+    if (lastUserMsg != null &&
+        (lastUserMsg.status == 'sending' || lastUserMsg.status == 'failed')) {
+      return false;
+    }
+    final expectedId = state.lastUserMessageId?.trim();
+    if (expectedId != null && expectedId.isNotEmpty) {
+      if (_disposed) return false;
+      final dbRow = await _ref
+          .read(messageRepositoryProvider)
+          .getById(expectedId);
+      if (dbRow != null &&
+          (dbRow.deletedAt != null ||
+              dbRow.replacedBy != null ||
+              dbRow.status == 'sending' ||
+              dbRow.status == 'failed')) {
+        return false;
+      }
+    }
+    return !_disposed;
+  }
+
+  Future<bool> _hasEligibleCompletedUserTurn(
+    String conversationId,
+    ConversationProactiveState state,
+  ) async {
+    if (_disposed) return false;
+    if (_ref.read(conversationSendingProvider(conversationId))) {
+      return false;
+    }
+    try {
+      final lastUserMsg = await _ref
+          .read(chatHistoryStoreProvider)
+          .getLastUserMessage(conversationId);
+      if (_disposed) return false;
+      return _isUserTurnCompletedForProactive(lastUserMsg, state);
+    } on StateError {
+      if (_disposed) return false;
+      rethrow;
+    }
+  }
+
   Future<void> _onConversationIdle(String conversationId) async {
     await _initFuture;
     if (_disposed) return;
@@ -119,6 +169,8 @@ class AnalyzerScheduler {
     if (conversation == null ||
         !_isSupervisorEnabledForConversation(conversation) ||
         !await _ownsConversation(conversationId) ||
+        _disposed ||
+        !await _hasEligibleCompletedUserTurn(conversationId, state) ||
         _disposed) {
       return;
     }
@@ -192,6 +244,31 @@ class AnalyzerScheduler {
     required String conversationId,
     required String? messageId,
     required DateTime occurredAt,
+  }) => _recordUserMessageActivity(
+    conversationId: conversationId,
+    messageId: messageId,
+    occurredAt: occurredAt,
+    startObservation: true,
+  );
+
+  /// Records that a user message send has started without arming the 5-minute
+  /// proactive observation timer until the turn actually finishes cleanly.
+  Future<void> recordUserSendStarted({
+    required String conversationId,
+    required String? messageId,
+    required DateTime occurredAt,
+  }) => _recordUserMessageActivity(
+    conversationId: conversationId,
+    messageId: messageId,
+    occurredAt: occurredAt,
+    startObservation: false,
+  );
+
+  Future<void> _recordUserMessageActivity({
+    required String conversationId,
+    required String? messageId,
+    required DateTime occurredAt,
+    required bool startObservation,
   }) async {
     final normalizedConversationId = conversationId.trim();
     if (normalizedConversationId.isEmpty) return;
@@ -228,10 +305,12 @@ class AnalyzerScheduler {
     final current =
         _states[normalizedConversationId] ??
         ConversationProactiveState(conversationId: normalizedConversationId);
-    final next = current.markUserMessage(
-      messageId: messageId,
-      occurredAt: occurredAt,
-    );
+    final next = current
+        .markUserMessage(
+          messageId: messageId,
+          occurredAt: occurredAt,
+        )
+        .withObservingUntil(null);
     await _setState(next);
     await _appendHistoryLog(
       category: AutoReplyTriggerLogCategory.wakeup,
@@ -241,8 +320,13 @@ class AnalyzerScheduler {
       metadata: {
         'messageId': messageId,
         'occurredAt': occurredAt.toIso8601String(),
+        'startObservation': startObservation,
       },
     );
+    if (!startObservation) {
+      await _syncNativeAnalyzerAlarm();
+      return;
+    }
     _scheduleAnalysisTimer(
       conversationId: normalizedConversationId,
       delay: _defaultDelay,
@@ -724,6 +808,16 @@ class AnalyzerScheduler {
         .read(chatHistoryStoreProvider)
         .getLastUserMessage(conversationId);
     if (!await _isAnalysisCurrent(conversationId, gen, lastUserMsg?.id)) return;
+    if (!await _isUserTurnCompletedForProactive(lastUserMsg, state)) {
+      await _appendHistoryLog(
+        category: AutoReplyTriggerLogCategory.analyzer,
+        event: 'analysis_skipped_incomplete_user_turn',
+        message: '跳过分析：上一条用户消息仍在发送中或已失败',
+        conversationId: conversationId,
+        metadata: {'status': lastUserMsg?.status},
+      );
+      return;
+    }
 
     var effectiveState = state;
     if (effectiveState.mode == ConversationProactiveMode.silent) {
@@ -1185,6 +1279,9 @@ class AnalyzerScheduler {
           await _ownsConversation(state.conversationId) &&
           (state.lastUserAt != null || state.observingUntil != null)) {
         if (_disposed) return;
+        if (!await _hasEligibleCompletedUserTurn(state.conversationId, state)) {
+          continue;
+        }
         if (state.observingUntil != null) {
           final remaining = state.observingUntil!.difference(now);
           _scheduleAnalysisTimer(

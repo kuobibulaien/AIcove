@@ -1,22 +1,28 @@
 """Transactional sync engine. No transport or platform paths in this layer."""
 import hashlib
+import json
 import time
 import uuid
 
+from pydantic import ValidationError
 from sqlalchemy import select, update, func
 from sqlalchemy.exc import IntegrityError
 
-from .contracts import KINDS, Mutation, Push, Restore, canonical
+from .contracts import KINDS, MESSAGE_CHILD_OWNER_KEYS, Mutation, Push, Restore, canonical, safe_op_id
 from .models import Account, Blob, Change, Entity, Receipt, Snapshot, ReadEntry
 from .reads import index_document, read_page
-from .setting_merge import merge_settings, content, media_references, explicit_setting_edit, SETTING_KINDS
-from .general_settings import project_payload, public_document
+from .setting_merge import merge_settings, content, explicit_setting_edit, SETTING_KINDS
+from .general_settings import project_media_ids, project_payload, public_document
 
 
 class SyncError(Exception):
     def __init__(self, code, message, status=409):
         self.code, self.message, self.status = code, message, status
         super().__init__(message)
+
+
+class MutationRejected(SyncError):
+    """Permanent rejection of a single operation, before writing a revision."""
 
 
 class SyncEngine:
@@ -132,17 +138,59 @@ class SyncEngine:
                             result=self.vault.seal(result)))
         self.db.flush()
 
-    def _mutate(self, account, device, mutation):
-        request = {'device_id': device, **mutation.model_dump()}
-        fingerprint, previous = self._receipt(mutation.op_id, request)
+    def _mutation_result(self, account, device, raw, op_id):
+        try:
+            mutation = Mutation.model_validate(raw)
+            request = {'device_id': device, **mutation.model_dump()}
+            rejection = None
+        except ValidationError as error:
+            mutation = None
+            # Invalid values (e.g. an escaped surrogate) cannot always be
+            # encoded by canonical(). Keep their wire fingerprint separate.
+            request = {'device_id': device, 'invalid_mutation': json.dumps(
+                raw, sort_keys=True, separators=(',', ':'))}
+            if any(item['type'] == 'document_too_large' for item in error.errors(include_input=False)):
+                rejection = ('document_too_large', '同步文档超过 4 MiB')
+            else:
+                rejection = ('invalid_mutation', '同步操作字段无效')
+        fingerprint, previous = self._receipt(op_id, request)
         if previous is not None:
             return previous
+        if mutation is not None:
+            try:
+                result = self._mutate(account, device, mutation)
+            except MutationRejected as error:
+                rejection = (error.code, error.message)
+        if rejection is not None:
+            code, message = rejection
+            result = {'op_id': op_id, 'status': 'rejected', 'code': code, 'message': message}
+        self._save_receipt(op_id, fingerprint, result)
+        return result
+
+    def _check_external_json(self, mutation):
+        payload = mutation.payload
+        if (mutation.kind not in {'settings', 'plugin_presets'} or mutation.action != 'put'
+                or 'json_value_media' not in payload):
+            return
+        digest = payload['json_value_sha256']
+        media = self._decode(self.db.get(Entity, (self.user, 'media_assets', digest)))['payload']
+        original = media.get('original_blob')
+        if not original:
+            raise SyncError('missing_media', '请先同步设置或预设的原件')
+        blob = self.db.get(Blob, (self.user, original))
+        if blob is None:
+            raise SyncError('missing_blob', '请先完成附件上传')
+        if (original != digest or media.get('original_sha256') != digest
+                or media['mime_type'] != 'application/json' or blob.size != payload['json_value_bytes']
+                or media['byte_length'] != blob.size):
+            raise MutationRejected('invalid_mutation', '设置或预设原件的校验信息不匹配')
+
+    def _mutate(self, account, device, mutation):
         # Fingerprint the original immutable request above, then enforce the
         # current scope on values we publish. Retried legacy requests stay safe.
-        mutation = mutation.model_copy(update={'payload': project_payload(mutation.kind, mutation.payload)})
-        if mutation.kind == 'settings' and mutation.payload.get('key') == 'aicove.ui_models.v1':
-            mutation = mutation.model_copy(update={'media_ids': sorted(
-                set(mutation.media_ids) & media_references(mutation.payload))})
+        payload = project_payload(mutation.kind, mutation.payload)
+        mutation = mutation.model_copy(update={'payload': payload,
+            'media_ids': project_media_ids(mutation.kind, payload, mutation.media_ids)})
         entity = self.db.get(Entity, (self.user, mutation.kind, mutation.entity_id))
         current = self._decode(entity)
         version = entity.version if entity else 0
@@ -150,14 +198,14 @@ class SyncEngine:
         if (mutation.kind == 'messages' and mutation.action == 'put' and current
                 and current['payload'].get('message_snapshot_version') == 1
                 and mutation.payload.get('message_snapshot_version') != 1):
-            raise SyncError('client_upgrade_required', '请更新客户端后同步完整消息快照')
-        child_owner = {'message_blocks':'message_id','message_projection_mappings':'raw_message_id'}.get(mutation.kind)
+            raise MutationRejected('client_upgrade_required', '请更新客户端后同步完整消息快照')
+        child_owner = MESSAGE_CHILD_OWNER_KEYS.get(mutation.kind)
         if child_owner:
             payload = current['payload'] if mutation.action == 'delete' and current else mutation.payload
-            owner = payload.get('row',{}).get(child_owner)
+            owner = (payload.get('row') or {}).get(child_owner)
             parent = self.db.get(Entity,(self.user,'messages',owner)) if owner else None
             if parent and self._decode(parent)['payload'].get('message_snapshot_version') == 1:
-                raise SyncError('client_upgrade_required', '请随完整消息快照同步显示结构')
+                raise MutationRejected('client_upgrade_required', '请随完整消息快照同步显示结构')
         if mutation.base_version > version:
             raise SyncError('future_version', '本地版本高于云端版本，请检查服务器恢复状态')
         for digest in mutation.blob_ids:
@@ -167,6 +215,7 @@ class SyncEngine:
             media = self.db.get(Entity, (self.user, 'media_assets', media_id))
             if media is None or media.deleted:
                 raise SyncError('missing_media', '请先同步图片或附件的身份信息')
+        self._check_external_json(mutation)
         if mutation.action == 'put' and current:
             merged = merge_settings(mutation.kind, current, mutation.payload,
                                     mutation.blob_ids, mutation.media_ids)
@@ -177,7 +226,7 @@ class SyncEngine:
             payload = dict(mutation.payload)
             for field in ('original_sha256', 'original_blob'):
                 if previous.get(field) and payload.get(field) and previous[field] != payload[field]:
-                    raise SyncError('media_identity_changed', '同一附件身份不能指向不同原图')
+                    raise MutationRejected('media_identity_changed', '同一附件身份不能指向不同原图')
                 payload[field] = previous.get(field) or payload.get(field)
             payload['thumbnail_blob'] = previous.get('thumbnail_blob') or payload.get('thumbnail_blob')
             payload['original_required'] = previous.get('original_required', False) or payload.get('original_required', False)
@@ -187,7 +236,7 @@ class SyncEngine:
                          previous.get('locations', []) + payload.get('locations', [])}
             payload['locations'] = [{'device_id': device, 'path': path} for device, path in sorted(locations)]
             if len(payload['locations']) > 100:
-                raise SyncError('media_locations_full', '附件保存位置超过支持数量')
+                raise MutationRejected('media_locations_full', '附件保存位置超过支持数量')
             blobs = sorted({value for value in (payload.get('thumbnail_blob'), payload.get('original_blob')) if value})
             if canonical(payload) == canonical(previous):
                 document = current
@@ -234,14 +283,20 @@ class SyncEngine:
             result = {'op_id': mutation.op_id, 'status': 'applied', 'document': document}
         if result['status'] != 'conflict':
             self._retire_equivalent_conflicts(account, mutation.kind, mutation.entity_id)
-        self._save_receipt(mutation.op_id, fingerprint, result)
         return result
 
     def push(self, request: Push):
         try:
+            op_ids = []
+            for raw in request.mutations:
+                op_id = raw.op_id if isinstance(raw, Mutation) else raw.get('op_id') if isinstance(raw, dict) else None
+                if not safe_op_id(op_id):
+                    raise SyncError('invalid_mutation', '批次包含无效的同步操作编号', 422)
+                op_ids.append(op_id)
             account = self._account(lock=True)
             self._check_epoch(account, request.epoch)
-            results = [self._mutate(account, request.device_id, m) for m in request.mutations]
+            results = [self._mutation_result(account, request.device_id, raw, op_id)
+                       for raw, op_id in zip(request.mutations, op_ids)]
             response = {'results': results, 'cursor': account.cursor, 'epoch': account.epoch}
             self.db.commit()  # No successful response is observable before this.
             return response

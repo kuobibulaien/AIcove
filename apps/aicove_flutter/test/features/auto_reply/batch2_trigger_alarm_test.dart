@@ -433,8 +433,7 @@ void main() {
       final claim = await AutoReplyClaimStore(fixture.database).stateOf(trigger.id)
           as AutoReplyClaimDelivered;
       expect(claim.messageId, anchor);
-      expect((await fixture.container.read(messageRepositoryProvider).getById(anchor))!
-          .rawPayload, isNot(contains('"bg_reprocessed":true')));
+      expect(await fixture.container.read(messageRepositoryProvider).getById(anchor), isNull);
       mediaFinished.complete();
       await run.timeout(const Duration(seconds: 10));
       expect((await fixture.container.read(messageRepositoryProvider).getById(anchor))!

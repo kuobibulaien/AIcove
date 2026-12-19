@@ -94,6 +94,8 @@ class _StreamPlaceholderDelivery {
 
   bool _partialTextTaken = false;
 
+  bool get hasDeliveredVisibleContent => _firstContentPrepared;
+
   /// Freeze once, before persistence yields, so queued reveals cannot advance.
   String takePartialText() {
     if (_partialTextTaken) return '';

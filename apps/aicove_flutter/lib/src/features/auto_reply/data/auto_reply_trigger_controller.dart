@@ -17,6 +17,8 @@ import 'auto_reply_dispatch_service.dart';
 import 'auto_reply_trigger.dart';
 import 'auto_reply_trigger_storage.dart';
 import 'background_service.dart';
+import 'background_delivery.dart';
+import 'background_message_reprocessor.dart';
 import 'proactive_owner_device.dart';
 import 'proactive_call_ledger.dart';
 import 'proactive_planner.dart';
@@ -666,11 +668,19 @@ class AutoReplyTriggerController extends AsyncNotifier<List<AutoReplyTrigger>> {
       try {
         if (await _settleStartedDelivery(trigger, now)) {
           final claim = await _claimStore.stateOf(trigger.id, now: now);
-          if (claim is AutoReplyClaimDelivered && !claim.isStalled(now)) {
-            wake(trigger, claim.startedAt.add(AutoReplyClaimStore.lease));
+          if (claim is AutoReplyClaimDelivered) {
+            final id = claim.messageId ?? backgroundTriggerMessageId(trigger.id);
+            if (await BackgroundDeliveryDraft.exists(id)) {
+              final media = await _claimStore.stateOf(AutoReplyClaimStore.mediaKey(id));
+              wake(trigger, media is AutoReplyClaimHeld
+                  ? media.leaseEndsAt.add(const Duration(seconds: 1))
+                  : now.add(const Duration(minutes: 1)));
+            } else if (!claim.isStalled(now)) {
+              wake(trigger, claim.startedAt.add(AutoReplyClaimStore.lease));
+            }
           } else if (claim is AutoReplyClaimHeld) {
             wake(trigger, claim.leaseEndsAt);
-          } else if (claim is! AutoReplyClaimDelivered) {
+          } else {
             wake(trigger, now.add(const Duration(minutes: 1)));
           }
           continue;
@@ -1101,9 +1111,14 @@ class AutoReplyTriggerController extends AsyncNotifier<List<AutoReplyTrigger>> {
       return true;
     }
     if (claim is! AutoReplyClaimDelivered) return false;
-    if (claim.isStalled(now)) {
-      await _finalizeInterruptedDelivery(trigger, claim);
+    final id = claim.messageId ?? backgroundTriggerMessageId(trigger.id);
+    if (await BackgroundDeliveryDraft.exists(id)) {
+      await ref.read(backgroundMessageReprocessorProvider).recoverPendingDeliveries();
+      if (await BackgroundDeliveryDraft.exists(id)) return true;
+    } else if (!claim.isStalled(now)) {
+      return true;
     }
+    await _finalizeInterruptedDelivery(trigger, claim);
     return true;
   }
 
@@ -1203,7 +1218,8 @@ class AutoReplyTriggerController extends AsyncNotifier<List<AutoReplyTrigger>> {
       // 模型配置不随任务快照：后台执行时现读最新设置（见 auto_reply_request_config.dart）
       await BackgroundService.scheduleOneOffTask(
         uniqueName: 'trigger_${trigger.id}',
-        requiresNetwork: !trigger.hasCachedContent,
+        requiresNetwork: !trigger.hasCachedContent ||
+            BackgroundMessageReprocessor.needsNetwork(trigger.cachedContent!),
         delay: delay.isNegative ? const Duration(seconds: 1) : delay,
         inputData: {
           'triggerId': trigger.id,

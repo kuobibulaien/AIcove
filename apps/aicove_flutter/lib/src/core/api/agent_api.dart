@@ -3,8 +3,11 @@ import 'manga_prompt_sanitizer.dart';
 import 'request_control.dart';
 import 'image_request_gate.dart';
 import 'media_request_retry.dart';
+import 'package:aicove_agent_kernel/aicove_agent_kernel.dart'
+    show KernelCancellation;
 import 'dart:async';
 import 'dart:isolate';
+import 'dart:io' show pid, SocketException, HttpException, HandshakeException;
 import 'dart:convert';
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
@@ -35,6 +38,7 @@ import '../../features/observability/trace_store.dart';
 export 'providers/token_usage.dart';
 
 part 'agent_api_direct_chat_support.dart';
+part 'model_transport_log.dart';
 part 'agent_api_stream_support.dart';
 part 'agent_image_api_support.dart';
 

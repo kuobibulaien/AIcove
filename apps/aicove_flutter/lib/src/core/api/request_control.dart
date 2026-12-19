@@ -1,9 +1,22 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:aicove_agent_kernel/aicove_agent_kernel.dart';
 import 'package:http/http.dart' as http;
+
+enum ModelTimeoutKind { headers, firstProgress, progressIdle, reasoningLimit }
+
+class ModelTimeoutException extends TimeoutException {
+  ModelTimeoutException(
+    super.message,
+    super.duration, {
+    required this.kind,
+  });
+
+  final ModelTimeoutKind kind;
+}
 
 /// Request-local control shared by every provider transport, including
 /// compaction requests. Zones preserve existing client/adapter signatures.
@@ -103,6 +116,15 @@ bool isTransientModelError(Object error) =>
     error is SocketException ||
     error is http.ClientException && error is! http.RequestAbortedException;
 
+bool isPermanentClientHttpError(Object error) =>
+    error is ModelHttpException &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status != 408 &&
+    error.status != 429;
+
+final _retryJitterRandom = math.Random();
+
 /// Retries only the supplied model round; executed tools are outside this
 /// closure. The delay and the in-flight request both remain cancellable.
 Future<T> retryModelRound<T>({
@@ -113,7 +135,11 @@ Future<T> retryModelRound<T>({
   Future<void> Function(Duration)? wait,
   int maxRetries = 3,
   Duration? attemptTimeout,
+  Duration? retryBudget,
+  bool Function(Object error)? canRetry,
+  double Function()? jitterFactor,
 }) async {
+  final budgetClock = retryBudget == null ? null : (Stopwatch()..start());
   for (var attempt = 0; ; attempt++) {
     cancellation.throwIfCancelled();
     try {
@@ -137,12 +163,29 @@ Future<T> retryModelRound<T>({
       final retryLimit = error is TimeoutException && maxRetries > 1
           ? 1
           : maxRetries;
-      if (attempt >= retryLimit || !isTransientModelError(error)) rethrow;
-      final exponential = Duration(milliseconds: 500 * (1 << attempt));
+      if (attempt >= retryLimit ||
+          !isTransientModelError(error) ||
+          (canRetry != null && !canRetry(error))) {
+        rethrow;
+      }
+      final baseMs = 500 * (1 << attempt);
+      final factor = jitterFactor != null
+          ? jitterFactor()
+          : (wait == null && error is ModelHttpException
+                ? 0.8 + _retryJitterRandom.nextDouble() * 0.4
+                : 1.0);
+      final exponential = Duration(
+        milliseconds: (baseMs * factor).round().clamp(1, 60000),
+      );
       final retryAfter = error is ModelHttpException ? error.retryAfter : null;
       final delay = retryAfter != null && retryAfter > exponential
           ? retryAfter
           : exponential;
+      if (retryBudget != null &&
+          budgetClock != null &&
+          budgetClock.elapsed + delay >= retryBudget) {
+        rethrow;
+      }
       onRetry?.call(attempt + 1, delay);
       onRetryWithLimit?.call(attempt + 1, retryLimit, delay);
       await cancellation.bind((wait ?? Future<void>.delayed)(delay));

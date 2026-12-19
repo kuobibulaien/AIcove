@@ -34,16 +34,13 @@ class DebugCenterPage extends StatelessWidget {
           builder: (context) => ListView(
             padding: moeUnderBarPadding(
               context,
-              EdgeInsets.symmetric(vertical: 16),
+              const EdgeInsets.symmetric(vertical: 16),
             ),
             children: [
               MoeSettingsGroup(
                 children: [
                   MoeSettingsRow(
-                    icon: Icons.article_outlined,
                     label: '用量与日志',
-                    subtitle: '模型用量账单、对话过程、运行异常',
-                    trailingType: MoeSettingsRowTrailing.chevron,
                     onTap: () => Navigator.of(context).push(
                       ParallaxSlidePageRoute(
                         page: const LogViewerPage(
@@ -53,10 +50,7 @@ class DebugCenterPage extends StatelessWidget {
                     ),
                   ),
                   MoeSettingsRow(
-                    icon: Icons.account_tree_outlined,
                     label: ContactContextListPage.title,
-                    subtitle: '查看某个联系人发给模型的完整上下文',
-                    trailingType: MoeSettingsRowTrailing.chevron,
                     onTap: () => Navigator.of(context).push(
                       ParallaxSlidePageRoute(
                         page: const ContactContextListPage(),
@@ -65,10 +59,7 @@ class DebugCenterPage extends StatelessWidget {
                   ),
                   if (kEnhancedRegenerateAvailable)
                     MoeSettingsRow(
-                      icon: Icons.auto_awesome_outlined,
                       label: '增强对话',
-                      subtitle: '配置增强生成（系统提示词 / 第一条用户消息 / 最近轮数）',
-                      trailingType: MoeSettingsRowTrailing.chevron,
                       onTap: () => Navigator.of(context).push(
                         ParallaxSlidePageRoute(
                           page: const EnhancedDialoguePage(),
@@ -76,10 +67,7 @@ class DebugCenterPage extends StatelessWidget {
                       ),
                     ),
                   MoeSettingsRow(
-                    icon: Icons.route_outlined,
                     label: '调用超时管理',
-                    subtitle: '配置模型与工具超时，生图路径切换已移到绘图设置',
-                    trailingType: MoeSettingsRowTrailing.chevron,
                     onTap: () => Navigator.of(context).push(
                       ParallaxSlidePageRoute(
                         page: const CallFlowManagementPage(),
@@ -87,10 +75,7 @@ class DebugCenterPage extends StatelessWidget {
                     ),
                   ),
                   MoeSettingsRow(
-                    icon: Icons.segment_outlined,
                     label: '消息分段',
-                    subtitle: '配置流式分段逐条展示延迟',
-                    trailingType: MoeSettingsRowTrailing.chevron,
                     onTap: () => Navigator.of(context).push(
                       ParallaxSlidePageRoute(
                         page: const MessageSegmentationDebugPage(),
@@ -98,23 +83,16 @@ class DebugCenterPage extends StatelessWidget {
                     ),
                   ),
                   MoeSettingsRow(
-                    icon: Icons.cloud_sync_outlined,
                     label: DataManagementPage.title,
-                    subtitle: '局域网同步（首选）、自建云同步、离线导入导出',
-                    trailingType: MoeSettingsRowTrailing.chevron,
                     onTap: () => Navigator.of(context).push(
                       ParallaxSlidePageRoute(page: const DataManagementPage()),
                     ),
                   ),
                   MoeSettingsRow(
-                    icon: Icons.more_horiz,
                     label: DebugOtherToolsPage.title,
-                    subtitle: '诊断导出、UI 组件库、流式监控、网络诊断',
-                    trailingType: MoeSettingsRowTrailing.chevron,
                     onTap: () => Navigator.of(context).push(
                       ParallaxSlidePageRoute(page: const DebugOtherToolsPage()),
                     ),
-                    showDivider: false,
                   ),
                 ],
               ),

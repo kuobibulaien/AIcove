@@ -4,6 +4,7 @@ import 'package:crypto/crypto.dart';
 
 import '../../../core/sync/cloud_setting_policy.dart';
 import '../data/cloud_document.dart';
+import '../data/cloud_media_codec.dart';
 
 const lanProtocolVersion = 1;
 const lanKinds = {
@@ -156,11 +157,12 @@ class LanRevision {
   }
 
   void validate({int? knownDocumentBytes}) {
-    if (!lanKinds.contains(kind) ||
-        id.isEmpty ||
-        id.length > 200 ||
-        (knownDocumentBytes ?? _bodyBytes.length + 74) > lanMaxDocumentBytes) {
+    if (!lanKinds.contains(kind) || id.isEmpty || id.length > 200) {
       throw const LanSyncFailure('局域网数据格式无效或版本不兼容');
+    }
+    final bytes = knownDocumentBytes ?? _bodyBytes.length + 74;
+    if (bytes > lanMaxDocumentBytes) {
+      throw LanSyncFailure('局域网同步记录大小为 $bytes 字节，超过 $lanMaxDocumentBytes 字节上限');
     }
     if (vector.isEmpty ||
         vector.length > 64 ||
@@ -176,6 +178,17 @@ class LanRevision {
     if (mediaIds.length > 500 ||
         mediaIds.any((id) => !RegExp(r'^[a-f0-9]{64}$').hasMatch(id))) {
       throw const LanSyncFailure('附件身份无效');
+    }
+    String? bodyId;
+    if (kind == 'settings' || kind == 'plugin_presets') {
+      try {
+        bodyId = CloudMediaCodec.externalBodyId(payload);
+      } on FormatException {
+        throw const LanSyncFailure('同步正文引用格式无效');
+      }
+      if (bodyId != null && !mediaIds.contains(bodyId)) {
+        throw const LanSyncFailure('同步记录缺少正文附件');
+      }
     }
     final times = payload['setting_times'];
     if (lanSettingKinds.contains(kind)) {
@@ -201,7 +214,9 @@ class LanRevision {
     // Device-local general fields are ignored on apply (keepLocalGeneralSettings),
     // not rejected: the local list grows over time, and revisions written
     // before a field became local must stay readable.
-    if (kind == 'settings' && payload['key'] == cloudUiModelsKey) {
+    if (kind == 'settings' &&
+        payload['key'] == cloudUiModelsKey &&
+        bodyId == null) {
       final value = payload['json_value'];
       if (value is! String || jsonDecode(value) is! Map) {
         throw const LanSyncFailure('通用设置格式无效');
@@ -246,6 +261,13 @@ Map<String, dynamic>? _mergeSettings(
   Map<String, dynamic> b,
 ) {
   final row = kind != 'settings';
+  // A detached body is one opaque wire value. Keep both concurrent edits so
+  // selecting either version preserves its entire body and original media IDs.
+  if (!row &&
+      (a.containsKey('json_value_media') ||
+          b.containsKey('json_value_media'))) {
+    return null;
+  }
   if (row && (a['row'] is! Map || b['row'] is! Map)) return null;
   // Business deletion is normally a soft-delete field, not a missing row.
   // Concurrent deletion and editing require an explicit choice.
@@ -407,7 +429,13 @@ List<LanRevision> reduceLanHeads(Iterable<LanRevision> input) {
           ].whereType<int>().reduce((a, b) => a > b ? a : b),
       },
       deleted: joined.deleted,
-      mediaIds: lanMediaReferences(payload).intersection(allowed).toList(),
+      // The equal-content path above already verified the same set of IDs.
+      // Any attachment references inside an external body are not in payload.
+      mediaIds:
+          joined.kind == 'plugin_presets' &&
+              payload.containsKey('json_value_media')
+          ? joined.mediaIds
+          : lanMediaReferences(payload).intersection(allowed).toList(),
     );
   }
   return [joined];

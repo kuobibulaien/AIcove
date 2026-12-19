@@ -106,7 +106,7 @@ ChatSendBackendService.prepareApiConfig
 - `st_preset_<hash>.json`：沿用既有预设信封；原始 `rawPreset` 保持不变，新增 `compatibilityData` 保存 `promptEnabled`、`regexEnabled`、`importedRegex`、`worldBooks`（源JSON、整本开关、entryEnabled）。既有 schemaVersion=2 信封的新增可选字段，旧文件无需迁移。
 - `plugin_settings.json`：默认预设 ID；旧 enabled 字段不再控制全局启停。默认没有默认预设，保留既有显式角色绑定行为，不自动把新预设应用到所有角色。
 - 本进程所有仓库实例串行写；读取校验信封ID与文件名一致，防止损坏信封将A的开关写进B；读-改-写在串行区中完成，临时文件flush后原子rename。写入/重导入失败不覆盖正常文件；队列空闲后释放Future。未承诺多进程同时编辑或断电的完整恢复保证。
-- 单次导入≤2MiB；每书≤2000条、每组合≤32本、regex≤1000条、组合附加资源≤16MiB。世界书在可终止isolate中执行；正则由后台 QuickJS 执行，每次 native 调用1秒中断、批次1500ms预算并附失败警告；扫描窗口文本另有2M字符上限。
+- 单次导入与单套组合附加资源统一采用与大文件分块同步通道对齐的 128 MiB 防误选安全兜底上限（流式读取、大文件后台 isolate 解码与解析，避免阻塞界面）；每书≤2000条、每组合≤32本、regex≤1000条。世界书在可终止isolate中执行；正则由后台 QuickJS 执行，每次 native 调用1秒中断、批次1500ms预算并附失败警告；扫描窗口文本另有2M字符上限。超过 2 MiB 的预设在局域网直连和云同步中自动切换为 128 MiB 大文件分块通道传输，离线角色备份亦会随角色设置打包并恢复所绑定的完整酒馆预设正文。
 - 不改聊天DB schema、不更改raw message/blocks、不覆盖角色提示词，不把正则结果写成canonical历史。
 
 诊断复用现有 `promptAssembly.sillyTavernPreset`：新增 effectivePresetId、worldInfo 的命中/跳过原因、位置、估算token；实际插入位置由 entries/finalMessages核对。`activated` 表示扫描命中，不保证marker开启或最终内容非空；最终装配结果才是模型收到的内容。未增加逐token或独立聊天正文日志。

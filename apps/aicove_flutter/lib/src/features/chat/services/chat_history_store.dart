@@ -10,6 +10,7 @@ import '../application/chat_media_regeneration.dart';
 import 'package:drift/drift.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/app_logger.dart';
 import '../../../core/database/database.dart' as db;
 import '../../../core/database/database_provider.dart';
 import '../../../core/database/converters/database_converters.dart';
@@ -25,6 +26,8 @@ import '../domain/chat_timeline_deletion.dart';
 import '../domain/conversation_context_window.dart';
 import 'chat_frontend_message_projection_service.dart';
 import 'chat_message_projection_codec.dart';
+import 'local_pending_send_registry.dart';
+import 'chat_message_processor.dart';
 import 'chat_types.dart';
 import 'conversation_short_window_store.dart';
 
@@ -253,34 +256,49 @@ class ChatHistoryStore {
         throw StateError('附件已不存在，原历史和编辑草稿均保留');
       }
     }
-    await _db.transaction(() async {
-      final revision = await _editRevision(draft.conversationId);
-      if (revision.version != draft.historyVersion) {
-        throw StateError('聊天记录已变化，未提交修改；请取消后重新编辑');
+    final registeredPendingSend =
+        replacement.role == 'user' && replacement.status == 'sending';
+    if (registeredPendingSend) {
+      await LocalPendingSendRegistry.register(
+        conversationId: draft.conversationId,
+        messageId: replacement.id,
+      );
+    }
+    try {
+      await _db.transaction(() async {
+        final revision = await _editRevision(draft.conversationId);
+        if (revision.version != draft.historyVersion) {
+          throw StateError('聊天记录已变化，未提交修改；请取消后重新编辑');
+        }
+        final index = _editAnchorIndex(
+            revision.messages, draft.messageId, revision.boundary);
+        final repo = _ref.read(messageRepositoryProvider);
+        if (replacement.role != 'user' ||
+            await repo.getById(replacement.id) != null) {
+          throw StateError('新消息无效，未更改历史');
+        }
+        final ids = revision.messages.skip(index).map((m) => m.id).toList();
+        final now = DateTime.now().millisecondsSinceEpoch;
+        await _ref
+            .read(messageBlockRepositoryProvider)
+            .softDeleteByMessages(ids, now);
+        await repo.softDeleteMany(
+            ids, now, now + const Duration(days: 30).inMilliseconds);
+        await _ref
+            .read(messageProjectionMappingRepositoryProvider)
+            .deleteByRawMessages(ids);
+        await _upsertSingleMessage(draft.conversationId, replacement);
+        await _ref.read(conversationRepositoryProvider).updateSummary(
+            draft.conversationId,
+            replacement.displayText,
+            replacement.createdAt.millisecondsSinceEpoch);
+      });
+    } catch (_) {
+      if (registeredPendingSend) {
+        await LocalPendingSendRegistry.clear(replacement.id);
       }
-      final index = _editAnchorIndex(
-          revision.messages, draft.messageId, revision.boundary);
-      final repo = _ref.read(messageRepositoryProvider);
-      if (replacement.role != 'user' ||
-          await repo.getById(replacement.id) != null) {
-        throw StateError('新消息无效，未更改历史');
-      }
-      final ids = revision.messages.skip(index).map((m) => m.id).toList();
-      final now = DateTime.now().millisecondsSinceEpoch;
-      await _ref
-          .read(messageBlockRepositoryProvider)
-          .softDeleteByMessages(ids, now);
-      await repo.softDeleteMany(
-          ids, now, now + const Duration(days: 30).inMilliseconds);
-      await _ref
-          .read(messageProjectionMappingRepositoryProvider)
-          .deleteByRawMessages(ids);
-      await _upsertSingleMessage(draft.conversationId, replacement);
-      await _ref.read(conversationRepositoryProvider).updateSummary(
-          draft.conversationId,
-          replacement.displayText,
-          replacement.createdAt.millisecondsSinceEpoch);
-    });
+      rethrow;
+    }
   }
 
   Future<List<Message>> loadCachedTimelineMessages(String conversationId) {
@@ -324,10 +342,19 @@ class ChatHistoryStore {
     required bool Function(String messageId) isActiveSend,
   }) async {
     final msgRepo = _ref.read(messageRepositoryProvider);
+    final staleLocalIds = await LocalPendingSendRegistry.staleMessageIds(
+      conversationId: conversationId,
+    );
     final recovered = await msgRepo.recoverInterruptedUserMessages(
       conversationId,
       isActiveSend: isActiveSend,
+      localDeadSendIds: staleLocalIds,
     );
+    if (staleLocalIds.isNotEmpty) {
+      await LocalPendingSendRegistry.clearMany(
+        staleLocalIds.where((id) => !isActiveSend(id)),
+      );
+    }
     if (recovered.isEmpty) return;
 
     // Patch only affected messages: reloading the entire timeline would drop
@@ -502,14 +529,29 @@ class ChatHistoryStore {
     required String displayText,
     bool updatePreview = true,
   }) async {
+    final registeredPendingSend =
+        message.role == 'user' && message.status == 'sending';
+    if (registeredPendingSend) {
+      await LocalPendingSendRegistry.register(
+        conversationId: conversationId,
+        messageId: message.id,
+      );
+    }
     await _clearStaleShortWindowIfConversationEmpty(conversationId);
-    await _upsertMessages(
-      conversationId: conversationId,
-      messages: [message],
-      previewText: displayText,
-      previewTime: message.createdAt,
-      updatePreview: updatePreview,
-    );
+    try {
+      await _upsertMessages(
+        conversationId: conversationId,
+        messages: [message],
+        previewText: displayText,
+        previewTime: message.createdAt,
+        updatePreview: updatePreview,
+      );
+    } catch (_) {
+      if (registeredPendingSend) {
+        await LocalPendingSendRegistry.clear(message.id);
+      }
+      rethrow;
+    }
   }
 
   Future<void> appendAssistantMessages({
@@ -537,6 +579,9 @@ class ChatHistoryStore {
             );
       }
     });
+    if (userMessageId.trim().isNotEmpty) {
+      await LocalPendingSendRegistry.clear(userMessageId);
+    }
 
     final shortWindowUpdates = <Message>[...messages];
     if (userMessageId.trim().isNotEmpty) {
@@ -577,15 +622,28 @@ class ChatHistoryStore {
           ? existing
           : null;
     }
-    await messages.insert(MessageConverter.toCompanion(message, conversationId));
-    await conversations.updateSummary(
-      conversationId,
-      summary,
-      message.createdAt.millisecondsSinceEpoch,
+    await _insertBackground(
+      database, conversation, MessageConverter.toCompanion(message, conversationId), summary,
     );
-    await conversations.incrementUnread(conversationId);
     return messages.getById(message.id);
   });
+
+  static Future<void> _insertBackground(
+    db.AppDatabase database,
+    db.Conversation conversation,
+    db.MessagesCompanion message,
+    String summary,
+  ) async {
+    await MessageRepository(database).insert(message);
+    final conversations = ConversationRepository(database);
+    // A recovered reminder may predate a newer conversation preview.
+    if ((conversation.lastMessageTime ?? 0) <= message.createdAt.value) {
+      await conversations.updateSummary(
+        conversation.id, summary, message.createdAt.value,
+      );
+    }
+    await conversations.incrementUnread(conversation.id);
+  }
 
   /// Publish a newly persisted anchor without discarding unrelated drafts.
   Future<void> publishBackgroundAnchor(db.Message row) async {
@@ -605,24 +663,43 @@ class ChatHistoryStore {
     );
   }
 
-  /// Publishes enrichment as one existing raw-message snapshot. The compare
-  /// prevents a slow plugin result from resurrecting or overwriting a synced edit.
+  /// Initial publication (with summary) and later repairs use the same
+  /// canonical snapshot. A repair must never recreate a deleted message.
   Future<bool> completeBackgroundMessageSnapshot({
     required db.Message original,
     required Message processedRaw,
     required List<Message> projectedMessages,
+    Future<bool> Function()? shouldCommit,
+    bool reprocessed = true,
+    String? initialSummary,
+    Future<void> Function()? afterCommit,
   }) async {
     if (projectedMessages.isEmpty) {
       throw StateError('Empty background projection');
     }
+    final originalPayload = Map<String, dynamic>.from(
+      jsonDecode(original.rawPayload ?? '{}') as Map,
+    );
+    final existingVoices = {
+      for (final op in ChatMessageProjectionCodec.supplementInsertOps(
+        originalPayload,
+      ))
+        if (op.kind == 'audio') op.audioUrl,
+    };
+    final withUnread = markNewVoicesUnread(projectedMessages);
     var projected = _normalizeProjectedMessagesForStorage(
       rawMessageId: original.id,
       rawCreatedAt: DateTime.fromMillisecondsSinceEpoch(original.createdAt),
-      messages: markNewVoicesUnread(projectedMessages),
+      messages: [
+        for (final (index, message) in projectedMessages.indexed)
+          if (message.audios.any((a) => existingVoices.contains(a.url)))
+            message
+          else
+            withUnread[index],
+      ],
     );
-    // Preparation is complete: persist its resolved display text (including
-    // failed-media text fallbacks), while rawReplyText remains model history.
-    // Ready media positions are captured by the existing supplement insert ops.
+    // Media (including pathless failures) lives in supplement ops, never
+    // in display text. Preserve the original reply only in rawReplyText.
     final displayText = StringBuffer();
     for (final message in projected) {
       final blocks = message.blocks;
@@ -640,6 +717,13 @@ class ChatHistoryStore {
         }
       }
     }
+    final hasImages = projected.any((m) => m.images.isNotEmpty);
+    final preview = hasImages
+        ? chatMessageProcessor.stripPluginTags(displayText.toString()).trim()
+        : '';
+    final safeContent = hasImages
+        ? (preview.isEmpty ? '[图片]' : preview)
+        : original.content;
     final resolvedRaw = processedRaw.copyWith(rawPayload: {
       ...?processedRaw.rawPayload,
       'displayReplyText': displayText.toString(),
@@ -647,11 +731,9 @@ class ChatHistoryStore {
     });
     final enriched = _rawWithFrontendMessages(resolvedRaw, projected);
     final payload = ChatMessageProjectionCodec.removeProjectedMessages({
-      ...Map<String, dynamic>.from(
-        jsonDecode(original.rawPayload ?? '{}') as Map,
-      ),
+      ...originalPayload,
       ...?enriched.rawPayload,
-      'bg_reprocessed': true,
+      'bg_reprocessed': reprocessed,
     });
     if (payload['proactive'] == true) {
       projected = ChatMessageProjectionCodec.applyRunStatus(projected, payload);
@@ -661,19 +743,30 @@ class ChatHistoryStore {
     );
     final committed = await cloudLocalWrite(
       () => _db.transaction(() async {
-        final current = await _ref
-            .read(messageRepositoryProvider)
-            .getById(original.id);
-        if (current == null ||
-            current.deletedAt != null ||
-            current.replacedBy != null ||
-            current.rawPayload != original.rawPayload ||
-            current.content != original.content ||
-            current.createdAt != original.createdAt) {
-          return false;
+        if (shouldCommit != null && !await shouldCommit()) return false;
+        final conversation = await _ref.read(conversationRepositoryProvider)
+            .getById(original.conversationId);
+        if (conversation == null || conversation.deletedAt != null) return false;
+        final current = await _ref.read(messageRepositoryProvider).getById(original.id);
+        if (initialSummary != null) {
+          if (current != null) return false;
+          await _insertBackground(
+            _db,
+            conversation,
+            original.toCompanion(false).copyWith(
+              content: Value(safeContent), rawPayload: Value(encoded),
+            ),
+            hasImages ? safeContent : initialSummary,
+          );
+        } else {
+          if (current != original || original.deletedAt != null || original.replacedBy != null) {
+            return false;
+          }
+          await (_db.update(_db.messages)..where((m) => m.id.equals(original.id)))
+              .write(db.MessagesCompanion(
+                content: Value(safeContent), rawPayload: Value(encoded),
+              ));
         }
-        await (_db.update(_db.messages)..where((m) => m.id.equals(original.id)))
-            .write(db.MessagesCompanion(rawPayload: Value(encoded)));
         await _syncProjectionMappingsForRawMessage(
           conversationId: original.conversationId,
           rawMessageId: original.id,
@@ -682,7 +775,9 @@ class ChatHistoryStore {
         return true;
       }),
     );
-    if (committed) {
+    if (!committed) return false;
+    await afterCommit?.call();
+    try {
       final cache = _ref.read(conversationTimelineCacheProvider);
       if (cache.isRawChangeInLoadedWindow(
         original.conversationId,
@@ -701,8 +796,11 @@ class ChatHistoryStore {
           messages: projected,
         );
       }
+    } catch (error) {
+      AppLogger.warning('ChatHistoryStore', 'Background timeline refresh failed',
+          metadata: {'errorType': error.runtimeType.toString()});
     }
-    return committed;
+    return true;
   }
 
   Future<void> appendAssistantRawMessage({
@@ -750,6 +848,9 @@ class ChatHistoryStore {
     });
     final committed = await cloudLocalWrite(commit);
     if (!committed) return;
+    if (userMessageId.trim().isNotEmpty) {
+      await LocalPendingSendRegistry.clear(userMessageId);
+    }
     // 原文提交之后把会话状态算到链尾（ADR0071）；失败只记日志，下次读取自愈。
     unawaited(
       _ref.read(conversationStatePortProvider).refresh(conversationId),
@@ -983,8 +1084,17 @@ class ChatHistoryStore {
     required String messageId,
     required String status,
   }) async {
+    if (status == 'sending') {
+      await LocalPendingSendRegistry.register(
+        conversationId: conversationId,
+        messageId: messageId,
+      );
+    }
     final msgRepo = _ref.read(messageRepositoryProvider);
     await msgRepo.updateStatus(messageId, status);
+    if (status != 'sending') {
+      await LocalPendingSendRegistry.clear(messageId);
+    }
 
     if (status == 'failed') {
       final messages = await _loadFrontendMessagesForMessageId(
@@ -2306,7 +2416,12 @@ class ChatHistoryStore {
   }) {
     final topic = sliceConversationContext(allMessages, contextStartId);
     final contextWindow = endBefore == null
-        ? topic
+        ? [
+            for (final message in topic)
+              if (message.status != 'failed' &&
+                  message.rawPayload?['runStatus'] != 'failed')
+                message,
+          ]
         : [
             for (final message in topic.take(
               (endBefore - (allMessages.length - topic.length)).clamp(
@@ -2917,7 +3032,8 @@ class ChatHistoryStore {
     if (block is ImageBlock) {
       final localPath = block.localPath?.trim();
       if (block.status == BlockStatus.pending ||
-          ((localPath == null || localPath.isEmpty) && block.versions.isEmpty &&
+          ((localPath == null || localPath.isEmpty) &&
+              (block.url?.trim().isEmpty ?? true) && block.versions.isEmpty &&
               block.status != BlockStatus.error)) {
         return null;
       }
@@ -2926,7 +3042,7 @@ class ChatHistoryStore {
         status: block.status,
         textCharsBefore: textCharsBefore,
         forceAppendToTail: forceAppendToTail,
-        localPath: localPath,
+        localPath: localPath, url: block.url,
         width: block.width, height: block.height,
         legacyMessageId: message.id, legacyBlockId: block.id,
         prompt: block.prompt,
@@ -2945,6 +3061,7 @@ class ChatHistoryStore {
         textCharsBefore: textCharsBefore,
         forceAppendToTail: forceAppendToTail,
         audioUrl: audioUrl,
+        legacyMessageId: message.id.startsWith('bg_') ? message.id : null,
         text: block.text?.trim(),
         unread: block.unread,
       );

@@ -14,6 +14,39 @@ import collect_diagnostics as collector
 
 
 class CollectorTest(unittest.TestCase):
+    def test_model_transport_snapshot_keeps_attempts_separate_and_redacted(self):
+        bundle = self.bundle()
+        rows = []
+        for i, (op, event) in enumerate([
+                ('req1', 'dispatch'), ('req1', 'timeout'), (None, 'retryScheduled'),
+                ('req2', 'headers'), ('req2', 'stalled'),
+                ('req3', 'dispatch'), ('req3', 'stalled'), ('req3', 'bodyComplete'),
+                ('req4', 'dispatch'), ('req4', 'cancelled')]):
+            rows.append(json.dumps({
+                'time': f'2026-09-10T11:00:0{i}Z', 'message': 'PRIVATE',
+                'metadata': {'category': 'modelTransport', 'traceId': 'tr_test',
+                             'operationId': op, 'turnId': 'msg_1', 'roundIndex': 1,
+                             'event': event, 'phase': 'readBody', 'bytes': 21,
+                             'heartbeats': 2, 'textChars': 0, 'streaming': True,
+                             'delayMs': 500, 'errorType': 'PRIVATE error', 'body': 'PRIVATE'}
+            }))
+        bundle['files']['app_2026-09-10.jsonl'] = '\n'.join(rows) + '\n'
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'export.json'
+            path.write_text(json.dumps(bundle))
+            out, summary = collector.collect(argparse.Namespace(
+                since='2h', from_dir=None, from_bundle=str(path), output=str(Path(temp) / 'out')))
+            self.assertEqual([(c['operationId'], c['reason']) for c in summary['candidates']], [
+                ('req1', 'model_transport_timeout'), ('req2', 'model_transport_no_terminal_in_snapshot'),
+                ('req3', 'model_transport_stalled')])
+            records = (out / 'operations.jsonl').read_text()
+            self.assertNotIn('PRIVATE', records)
+            self.assertEqual(json.loads(records.splitlines()[2])['delayMs'], 500)
+            with contextlib.redirect_stdout(io.StringIO()) as captured:
+                collector.print_records(out, trace='tr_test', event='stalled')
+            self.assertIn('heartbeats=2', captured.getvalue())
+            self.assertIn('operationId=req2', captured.getvalue())
+
     def test_run_as_denied_is_not_reported_as_empty_logs(self):
         device = collector.Adb('device_1', 'com.example.aicove_flutter')
         with patch.object(device, 'run', return_value='run-as: package not debuggable'):

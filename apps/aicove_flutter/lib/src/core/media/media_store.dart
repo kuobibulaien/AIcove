@@ -38,6 +38,7 @@ class LocalMedia {
 /// Originals stay in their existing location. This store never expires them.
 class MediaStore {
   MediaStore(this.root, this.deviceId);
+  static const maxBlobBytes = 128 * 1024 * 1024;
   final Directory root;
   final String deviceId;
   final _arrivals = StreamController<String>.broadcast();
@@ -87,6 +88,9 @@ class MediaStore {
     if (!validMediaId(id)) throw const FormatException('无效的图片 ID');
     return File(p.join(root.path, 'assets', id, 'record.json'));
   }
+
+  File _managedOriginal(String id, String extension) =>
+      File(p.join(_record(id).parent.path, 'original$extension'));
 
   String _sourceKey(String source) =>
       sha256.convert(utf8.encode(source)).toString();
@@ -253,6 +257,60 @@ class MediaStore {
             originalRequired: originalRequired,
           ),
         );
+  }
+
+  /// Registers an original from memory without borrowing an external path.
+  Future<LocalMedia> registerBytes(
+    Uint8List bytes, {
+    required String mimeType,
+    String extension = '.json',
+    required int createdAtMs,
+    bool originalRequired = true,
+  }) async {
+    if (bytes.length > maxBlobBytes) {
+      throw const FileSystemException('单个附件超过 128 MiB');
+    }
+    if (!RegExp(r'^\.[a-zA-Z0-9]{1,12}$').hasMatch(extension)) {
+      throw const FormatException('无效的附件扩展名');
+    }
+    final id = sha256.convert(bytes).toString();
+    final registrationKey = 'bytes:$id';
+    final record = await _registrations.putIfAbsent(registrationKey, () async {
+      try {
+        final file = _managedOriginal(id, extension);
+        final previous = await load(id);
+        if (!await file.exists() ||
+            (await sha256.bind(file.openRead()).first).toString() != id) {
+          await _atomicBytes(file, bytes);
+        }
+        if (previous?.originalPath == file.path &&
+            previous?.asset.mimeType == mimeType &&
+            previous?.asset.originalSha256 == id &&
+            previous?.asset.byteLength == bytes.length) {
+          return previous!;
+        }
+        final stored = LocalMedia(
+          MediaAsset(
+            id: id,
+            mimeType: mimeType,
+            byteLength: bytes.length,
+            createdAtMs: previous?.asset.createdAtMs ?? createdAtMs,
+            originalRequired:
+                originalRequired || (previous?.asset.originalRequired ?? false),
+            lastChatAtMs: previous?.asset.lastChatAtMs,
+            originalSha256: id,
+            originalBlob: previous?.asset.originalBlob,
+            locations: previous?.asset.locations ?? const [],
+          ),
+          originalPath: file.path,
+        );
+        await save(stored);
+        return stored;
+      } finally {
+        _registrations.remove(registrationKey);
+      }
+    });
+    return _withUsage(record, createdAtMs, originalRequired);
   }
 
   Future<LocalMedia> noteUsage(
@@ -537,10 +595,10 @@ class MediaStore {
     if (record == null) throw OriginalMediaUnavailable(id);
     final destination =
         record.originalPath ??
-        p.join(
-          _record(id).parent.path,
-          'original.${mediaFileExtension(record.asset.mimeType)}',
-        );
+        _managedOriginal(
+          id,
+          '.${mediaFileExtension(record.asset.mimeType)}',
+        ).path;
     if (record.originalPath == null) {
       await (await _index).put('sources', _sourceKey(destination), {
         'id': id,
@@ -555,12 +613,22 @@ class MediaStore {
     if (record?.originalPath != null &&
         await File(record!.originalPath!).exists()) {
       final file = File(record.originalPath!);
-      if (record.asset.originalSha256 == null ||
+      final asset = record.asset;
+      if (asset.originalSha256 == null ||
           (await sha256.bind(file.openRead()).first).toString() ==
-              record.asset.originalSha256) {
+              asset.originalSha256) {
         return file;
       }
-      throw const FileSystemException('原图内容已变化，请重新选择图片后再操作');
+      // A synced JSON body is our own cache, not a file the user chose.
+      // Re-fetch only that cache and only under the same content identity.
+      if (!allowDownload ||
+          downloadBlob == null ||
+          asset.mimeType != 'application/json' ||
+          asset.originalSha256 != id ||
+          asset.originalBlob != id ||
+          !p.equals(file.path, _managedOriginal(id, '.json').path)) {
+        throw const FileSystemException('原图内容已变化，请重新选择图片后再操作');
+      }
     }
     if (allowDownload &&
         record?.asset.originalBlob != null &&
@@ -589,9 +657,7 @@ class MediaStore {
 
   Future<File> _fetchOriginal(MediaAsset asset) async {
     final extension = mediaFileExtension(asset.mimeType);
-    final target = File(
-      p.join(_record(asset.id).parent.path, 'original.$extension'),
-    );
+    final target = _managedOriginal(asset.id, '.$extension');
     await _fetch(asset.originalBlob!, target);
     return target;
   }
@@ -600,19 +666,28 @@ class MediaStore {
     if (downloadBlob == null) throw const FileSystemException('附件下载服务尚未连接');
     await target.parent.create(recursive: true);
     final temporary = File('${target.path}.${const Uuid().v4()}.download');
-    await downloadBlob!(digest, temporary);
-    if ((await sha256.bind(temporary.openRead()).first).toString() != digest) {
-      throw const FormatException('附件校验失败，未替换已有文件');
+    try {
+      await downloadBlob!(digest, temporary);
+      if ((await sha256.bind(temporary.openRead()).first).toString() !=
+          digest) {
+        throw const FormatException('附件校验失败，未替换已有文件');
+      }
+      await temporary.rename(target.path);
+    } finally {
+      if (await temporary.exists()) await temporary.delete();
     }
-    await temporary.rename(target.path);
   }
 }
 
 Future<void> _atomicBytes(File file, List<int> bytes) async {
   await file.parent.create(recursive: true);
   final temporary = File('${file.path}.${const Uuid().v4()}.writing');
-  await temporary.writeAsBytes(bytes, flush: true);
-  await temporary.rename(file.path);
+  try {
+    await temporary.writeAsBytes(bytes, flush: true);
+    await temporary.rename(file.path);
+  } finally {
+    if (await temporary.exists()) await temporary.delete();
+  }
 }
 
 (Uint8List, int, int) _createThumbnailFallback(String path) {
@@ -642,7 +717,7 @@ Future<void> _downloadSource(Uri uri, File target) async {
     try {
       await for (final chunk in response) {
         size += chunk.length;
-        if (size > 128 * 1024 * 1024) {
+        if (size > MediaStore.maxBlobBytes) {
           throw const FileSystemException('单个附件超过 128 MiB');
         }
         sink.add(chunk);

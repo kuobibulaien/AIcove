@@ -729,7 +729,7 @@ void main() {
           ),
           throwsA(isA<ModelHttpException>()),
         );
-        expect(requests, streaming ? 2 : 1);
+        expect(requests, 1);
         expect((await items(notifier)).first.failedRequests, 1);
       },
     );

@@ -352,6 +352,69 @@ void main() {
     );
   }
 
+  test(
+    'indexed cloud read restores external presets and prompt packs before returning',
+    () async {
+      final phone = await device('phone');
+      await seed(phone);
+      const key = 'aicove.plugins.prompt_packs.v1';
+      final pack = jsonEncode({
+        'packs': ['题' * 1800000],
+      });
+      await saveCloudPreference(phone.local.preferences, key, pack, atMs: 100);
+      final source = '{ "prompt": "${'a' * 5500000}" }\n';
+      File preset(Device d) =>
+          File('${d.local.fileRoots['presets']!.path}/preset.json');
+      await preset(phone).parent.create(recursive: true);
+      await preset(phone).writeAsString(source);
+      await phone.sync.enable();
+      expect(phone.remote.uploadedDigests.toSet(), hasLength(2));
+      final mac = await device('mac');
+      await mac.sync.enable();
+      expect(await preset(mac).readAsString(), source);
+      expect(mac.local.preferences.getString(key), pack);
+      expect(await mac.local.rows('SELECT * FROM cloud_inbox'), isEmpty);
+      await mac.sync.waitForMedia();
+      await mac.sync.synchronize();
+      expect(
+        mac.remote.publishedKinds.intersection({'settings', 'plugin_presets'}),
+        isEmpty,
+      );
+      await mac.sync.waitForMedia();
+      await phone.sync.waitForMedia();
+    },
+  );
+
+  test(
+    'real mixed push isolates a message over 4 MiB until its next edit',
+    () async {
+      final phone = await device('phone');
+      await seed(phone);
+      await phone.local.execute(
+        "INSERT INTO messages(id,conversation_id,role,content,created_at) VALUES('large','role','user',?,1)",
+        ['x' * (4 * 1024 * 1024 + 1)],
+      );
+      await phone.sync.enable();
+      final refused = (await phone.local.quarantined()).single;
+      expect(refused['entity_id'], 'large');
+      expect(refused['code'], 'document_too_large');
+      final mac = await device('mac');
+      await mac.sync.enable();
+      expect(await mac.local.read('messages', 'text'), isNotNull);
+      expect(await mac.local.read('messages', 'large'), isNull);
+      await phone.local.execute(
+        "UPDATE messages SET content='fixed' WHERE id='large'",
+      );
+      await phone.sync.synchronize();
+      expect(await phone.local.quarantined(), isEmpty);
+      await mac.sync.synchronize();
+      expect(
+        (await mac.local.read('messages', 'large'))!.payload['row']['content'],
+        'fixed',
+      );
+    },
+  );
+
   test('cloud transfers context and memory to an empty receiver', () async {
     final phone = await device('phone');
     await seed(phone);

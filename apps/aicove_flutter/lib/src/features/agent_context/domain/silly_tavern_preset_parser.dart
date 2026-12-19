@@ -1,6 +1,8 @@
 library;
 
 import 'dart:convert';
+import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
@@ -18,12 +20,34 @@ class SillyTavernPresetParseException implements Exception {
 
 /// SillyTavern Chat Completion 预设唯一 JSON 解析入口。
 class SillyTavernPresetParser {
-  static const int maxSourceBytes = 16 * 1024 * 1024;
+  /// 与大文件分块同步通道（128 MiB）对齐的防误选／防内存溢出安全兜底上限。
+  static const int maxSourceBytes = 128 * 1024 * 1024;
+  static const int backgroundWorkThresholdBytes = 512 * 1024;
   static const int maxPromptCount = 1000;
   static const int maxOrderGroupCount = 100;
   static const int maxOrderEntryCount = 2000;
 
   const SillyTavernPresetParser();
+
+  /// 流式读取字节并在超限时立即中断；超过后台阈值时自动在后台 isolate 解码 UTF-8。
+  static Future<String> decodeBoundedByteStream(
+    Stream<List<int>> stream, {
+    int maxBytes = maxSourceBytes,
+    String tooLargeMessage = '文件超过 128 MB，已拒绝导入',
+  }) async {
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in stream) {
+      if (builder.length + chunk.length > maxBytes) {
+        throw FormatException(tooLargeMessage);
+      }
+      builder.add(chunk);
+    }
+    final bytes = builder.takeBytes();
+    if (bytes.length > backgroundWorkThresholdBytes) {
+      return Isolate.run(() => utf8.decode(bytes));
+    }
+    return utf8.decode(bytes);
+  }
 
   SillyTavernPreset parseSource(
     String source, {
@@ -34,7 +58,7 @@ class SillyTavernPresetParser {
     bool regexAuthorized = false,
   }) {
     if (utf8.encode(source).length > maxSourceBytes) {
-      throw const SillyTavernPresetParseException('预设文件超过 16 MB，已拒绝导入');
+      throw const SillyTavernPresetParseException('预设文件超过 128 MB，已拒绝导入');
     }
 
     dynamic decoded;
@@ -319,15 +343,15 @@ class SillyTavernPresetParser {
     List<String> warnings,
   ) {
     if (rawOrder is! List || rawOrder.isEmpty) return const [];
-    if (rawOrder.length > maxOrderGroupCount) {
-      throw const SillyTavernPresetParseException(
-        'prompt_order 分组数量超过安全上限 100',
-      );
-    }
 
     final looksLikeDirectOrder = rawOrder.every(
       (item) => item is Map && item.containsKey('identifier'),
     );
+    if (!looksLikeDirectOrder && rawOrder.length > maxOrderGroupCount) {
+      throw const SillyTavernPresetParseException(
+        'prompt_order 分组数量超过安全上限 100',
+      );
+    }
     final rawGroups = looksLikeDirectOrder
         ? <dynamic>[
             <String, dynamic>{'order': rawOrder},

@@ -222,6 +222,111 @@ void main() {
         'characterName': '理',
       };
 
+  for (final worker in [true, false]) {
+    test('crashed private draft resumes past the fire window, worker=$worker', () async {
+      final prefs = await SharedPreferences.getInstance();
+      final old = DateTime.now().subtract(const Duration(hours: 3));
+      final id = backgroundTriggerMessageId(_trigger);
+      const body = '准备好了<tts>早上好</tts>';
+      final payload = buildBackgroundAssistantStoragePayload(body);
+      final key = 'local.bg_pending_delivery.$id';
+      await prefs.setString(_triggerKey, jsonEncode([
+        {..._triggerJson(), 'next_fire_at': old.toIso8601String(), 'manual': false},
+      ]));
+      final draft = jsonEncode({
+        'messageId': id, 'conversationId': _conv, 'triggerId': _trigger,
+        'createdAt': old.millisecondsSinceEpoch, 'rawText': body,
+        'displayText': payload.displayText,
+        'rawPayload': {...payload.rawPayload, 'bg_origin_device_id': await MediaStore.localDeviceId},
+      });
+      await prefs.setString(key, draft);
+      await prefs.setInt('local.bg_reprocess.attempts.$id', 1);
+      await _withDb((database) async {
+        final claims = AutoReplyClaimStore(database);
+        final token = (await claims.tryClaim(triggerId: _trigger, claimedBy: 'worker', now: old))!;
+        await claims.beginDelivery(_trigger, token, messageId: id, now: old);
+        await claims.tryClaimMedia(id, now: old);
+      });
+      var preparations = 0;
+      final overrides = [
+        chatTtsHandlerProvider.overrideWithValue(_MediaPreparation((raw, events) async {
+          preparations++;
+          expect(await _messages(), isEmpty);
+          expect(raw.rawPayload!['rawReplyText'], body);
+          return [model.Message.fromBlocks(
+            id: 'audio', role: 'assistant', createdAt: raw.createdAt,
+            blocks: [AudioBlock(messageId: 'audio', url: 'restored.wav', text: '早上好')],
+          )];
+        })),
+      ];
+      if (worker) {
+        await runActiveReplyTaskForTest(task(),
+          generate: (_) => fail('Draft recovery must not generate another reply'),
+          mediaOverrides: overrides,
+        );
+        expect(await _status(), 'fired');
+      } else {
+        await _withDb((database) async {
+          final providers = ProviderContainer(overrides: [
+            databaseProvider.overrideWithValue(database), ...overrides,
+          ]);
+          try {
+            await providers.read(backgroundMessageReprocessorProvider).reprocessRecentBackgroundMessages();
+          } finally {
+            providers.dispose();
+          }
+        });
+      }
+      expect(preparations, 1);
+      expect(prefs.containsKey(key), false);
+      expect(prefs.getInt('local.bg_reprocess.attempts.$id'), 2);
+      final row = (await _messages()).single;
+      expect(row.createdAt, old.millisecondsSinceEpoch);
+      expect(row.rawPayload, contains('restored.wav'));
+      expect(jsonDecode(row.rawPayload!)['bg_reprocessed'], true);
+      expect(await _unread(), 1);
+      // A kill between COMMIT and preference cleanup must not deliver twice.
+      await prefs.setString(key, draft);
+      await _withDb((database) async {
+        final providers = ProviderContainer(overrides: [
+          databaseProvider.overrideWithValue(database), ...overrides,
+        ]);
+        try {
+          await providers.read(backgroundMessageReprocessorProvider).recoverPendingDeliveries();
+        } finally {
+          providers.dispose();
+        }
+      });
+      expect(await _unread(), 1);
+      expect(preparations, 1);
+      expect(prefs.containsKey(key), false);
+    });
+  }
+
+  test('WorkManager uses the short notification for a failed image-only reply', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    const channel = MethodChannel('dexterous.com/flutter/local_notifications');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final bodies = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'show') bodies.add((call.arguments as Map)['body'] as String);
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_triggerKey, jsonEncode([
+      {..._triggerJson(), 'cached_content': '<image>private scene</image>'},
+    ]));
+    await runActiveReplyTaskForTest(task(), mediaOverrides: [
+      chatTtsHandlerProvider.overrideWithValue(_MediaPreparation(
+        (_, _) async => throw StateError('preparation failed'),
+      )),
+    ]);
+    expect(bodies, ['[图片]']);
+    expect((await _messages()).single.content, '[图片]');
+  });
+
   for (final timesOut in [false, true]) {
     test('WorkManager notifies after media preparation (timeout: $timesOut)', () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
@@ -261,9 +366,9 @@ void main() {
       final picture = await File(p.join(root.path, 'generated.png'))
           .writeAsBytes([1, 2, 3]);
       final handler = _MediaPreparation((raw, events) async {
-        final placeholder = (await _messages()).single;
-        expect(placeholder.id, id);
-        expect(jsonDecode(placeholder.rawPayload!)['bg_reprocessed'], isNot(true));
+        expect(await _messages(), isEmpty);
+        expect(await _unread(), 0);
+        expect(prefs.containsKey('local.bg_pending_delivery.$id'), true);
         expect(events.any((event) => event.type == 'image_generate'), true);
         expect(events.any((event) => event.type == 'tts_convert'), false);
         expect(notifications, isEmpty);
@@ -313,14 +418,30 @@ void main() {
       final row = (await _messages()).single;
       final payload = jsonDecode(row.rawPayload!) as Map<String, dynamic>;
       expect(payload['bg_origin_device_id'], await MediaStore.localDeviceId);
-      expect(payload['bg_reprocessed'], timesOut ? isNull : isTrue);
+      expect(payload['bg_reprocessed'], !timesOut);
+      expect(prefs.containsKey('local.bg_pending_delivery.$id'), false);
       expect(preparations, [if (!timesOut) 'prepared', 'notified']);
       expect((notifications.single.arguments as Map)['body'], timesOut
           ? buildBackgroundAssistantStoragePayload(reply).displayText
           : '补齐后的摘要');
       expect(await _status(), 'fired');
       expect(await _unread(), 1);
-      expect(row.content, reply);
+      expect(row.content, isNot(contains('月亮')));
+      expect(payload['rawReplyText'], reply);
+      expect(payload['displayReplyText'], isNot(contains('月亮')));
+      expect(payload['processedText'], isNot(contains('月亮')));
+      if (timesOut) {
+        final projected = const ChatFrontendMessageProjectionService()
+            .projectMessage(model.Message(
+              id: row.id, role: 'assistant', content: row.content,
+              createdAt: DateTime.fromMillisecondsSinceEpoch(row.createdAt),
+              rawPayload: payload,
+            ));
+        final image = projected.expand((m) => m.images).single;
+        expect(image.status, BlockStatus.error);
+        expect(image.prompt, '月亮');
+        expect(projected.map((m) => m.displayText).join(), isNot(contains('月亮')));
+      }
       if (!timesOut) {
         final blocks = const ChatFrontendMessageProjectionService()
             .projectMessage(model.Message(
@@ -335,11 +456,6 @@ void main() {
         expect(blocks.any((b) => b.status == BlockStatus.pending), isFalse);
       } else {
         await _withDb((database) async {
-          await database.customStatement(
-            'UPDATE auto_reply_trigger_claims SET completed_at = ? WHERE trigger_id = ?',
-            [DateTime.now().subtract(const Duration(minutes: 11)).millisecondsSinceEpoch,
-             _trigger],
-          );
           final foreground = ProviderContainer(overrides: [
             databaseProvider.overrideWithValue(database),
             chatTtsHandlerProvider.overrideWithValue(_MediaPreparation(

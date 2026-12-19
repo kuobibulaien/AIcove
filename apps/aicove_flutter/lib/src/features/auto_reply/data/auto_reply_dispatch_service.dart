@@ -10,7 +10,7 @@ import '../../../core/database/converters/database_converters.dart';
 import '../../../core/sync/cloud_local_write.dart';
 import '../../chat/conversation_providers.dart';
 import '../../chat/domain/conversation.dart';
-import '../../chat/services/chat_history_store.dart';
+import 'background_delivery.dart';
 import '../../chat/domain/message.dart';
 import '../../settings/app_settings.dart';
 import '../../plugins/prompts/plugin_prompts.dart';
@@ -212,6 +212,7 @@ class AutoReplyDispatchService {
     }
 
     var deliveryStarted = false;
+    String? pendingId;
     try {
       await _appendHistoryLog(
         event: 'dispatch_started',
@@ -290,6 +291,7 @@ class AutoReplyDispatchService {
         return const AutoReplyDispatchResult.superseded();
       }
       deliveryStarted = true;
+      pendingId = rawId;
       if (claimToken != null && deliveryToken == null) {
         // A call already claimed delivery before falling back to a message.
         await claims.attachDeliveryMessage(trigger.id, claimToken, rawId);
@@ -299,43 +301,22 @@ class AutoReplyDispatchService {
         reachOutKind: trigger.reachOutKind,
       );
       final origin = await MediaStore.localDeviceId;
-      final row = await cloudLocalWrite(
-        () => ChatHistoryStore.saveBackgroundMessage(
-          database: _ref.read(databaseProvider),
-          conversationId: targetConversationId,
-          message: Message(
-            id: rawId,
-            role: 'assistant',
-            createdAt: now,
-            content: payload.rawText,
-            rawPayload: {...payload.rawPayload, 'bg_origin_device_id': origin},
-          ),
-          summary: payload.displayText,
-          shouldCommit: shouldCommit,
+      final row = await _ref.read(backgroundMessageReprocessorProvider).deliver(
+        conversationId: targetConversationId,
+        triggerId: claimToken == null ? '' : trigger.id,
+        message: Message(
+          id: rawId,
+          role: 'assistant',
+          createdAt: now,
+          content: payload.rawText,
+          rawPayload: {...payload.rawPayload, 'bg_origin_device_id': origin},
         ),
+        summary: payload.displayText,
+        shouldCommit: shouldCommit,
       );
       if (row == null) {
         return AutoReplyDispatchResult.skipped(
           invalidReason ?? 'delivery_anchor_no_longer_active',
-        );
-      }
-
-      try {
-        await _ref.read(chatHistoryStoreProvider).publishBackgroundAnchor(row);
-      } catch (e) {
-        // The durable anchor is already delivered. A cache fault cannot
-        // turn it into a send failure or prevent media preparation.
-        AppLogger.warning(
-          'AutoReplyDispatchService',
-          'Failed to refresh background anchor in timeline',
-          metadata: {'errorType': e.runtimeType.toString()},
-        );
-      }
-      if (BackgroundMessageReprocessor.hasMediaTags(normalizedReply)) {
-        await _ref.read(backgroundMessageReprocessorProvider).reprocessMessage(
-          row,
-          timeout: backgroundMediaBudget,
-          skipClaimGuard: true,
         );
       }
       AppLogger.info(
@@ -380,7 +361,8 @@ class AutoReplyDispatchService {
       // 已开始写消息时失败：可能写了一部分，不再重试，免得重复。
       return AutoReplyDispatchResult.failed(
         e.toString(),
-        retryable: !deliveryStarted,
+        retryable: !deliveryStarted ||
+            (pendingId != null && await BackgroundDeliveryDraft.exists(pendingId)),
       );
     }
   }

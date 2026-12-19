@@ -1476,6 +1476,269 @@ void main() {
     },
   );
 
+  test('large Tavern presets pull and push with usable role bindings', () async {
+    await pair();
+    final payload = '开场\n${'正文😀' * (550 * 1024)}\n收尾';
+    final stores = [
+      for (final device in [a, b])
+        SillyTavernPresetStore(
+          documentsDirectoryResolver: () async => device.local.documents,
+        ),
+    ];
+    final presets =
+        <({String id, String text, String role, String document})>[];
+    for (final (i, device) in [a, b].indexed) {
+      final text = '$i:$payload';
+      final preset = await stores[i].importSource(
+        jsonEncode({
+          'name': 'Large Tavern $i',
+          'prompts': [
+            {'identifier': 'main', 'role': 'system', 'content': text},
+          ],
+          'prompt_order': [
+            {'identifier': 'main', 'enabled': true},
+          ],
+        }),
+        sourceFileName: 'large-$i.json',
+      );
+      final filename = '${preset.id}.json';
+      expect(
+        await File(
+          '${device.local.fileRoots['presets']!.path}/$filename',
+        ).length(),
+        greaterThan(5 * 1024 * 1024),
+      );
+      final role = 'role-$i';
+      await device.local.execute(
+        'INSERT INTO conversations(id,title,display_name,created_at,updated_at,recipe_id) VALUES(?,?,?,?,?,?)',
+        [role, 'Role $i', 'Role $i', 1, 1, preset.id],
+      );
+      presets.add((
+        id: preset.id,
+        text: text,
+        role: role,
+        document: cloudObjectId('presets:$filename'),
+      ));
+    }
+
+    // The initiating device pulls B's new preset and pushes A's; no other
+    // round is allowed to repair a failed transfer before checking both sides.
+    await sa.synchronize();
+    final firstHeads = <String>[];
+    for (final (i, preset) in presets.indexed) {
+      final target = [b, a][i];
+      final recipeId =
+          (await target.local.read(
+                'conversations',
+                preset.role,
+              ))!.payload['row']['recipe_id']
+              as String;
+      expect(recipeId, preset.id);
+      final received = await stores[1 - i].get(recipeId);
+      expect(received, isNotNull);
+      expect(received!.promptsById['main']!.content == preset.text, isTrue);
+      final entity = (await target.local.rows(
+        "SELECT heads_json FROM lan_entities WHERE kind='plugin_presets' AND entity_id=?",
+        [preset.document],
+      )).single;
+      final head =
+          (jsonDecode(entity['heads_json'] as String) as List).single as String;
+      firstHeads.add(head);
+      final revision = await target.repo.revision(head);
+      expect(revision.payload, contains('json_value_media'));
+      expect(revision.payload, isNot(contains('json_value')));
+      expect(revision.mediaIds, hasLength(1));
+      expect(await target.local.rows('SELECT * FROM lan_media_queue'), isEmpty);
+    }
+
+    // Reverse the initiator and change both originals. Also verify capture of
+    // the restored bodies does not create echo revisions with new fingerprints.
+    for (final (i, preset) in presets.indexed) {
+      await stores[i].renamePreset(preset.id, 'Renamed $i');
+    }
+    await sb.synchronize();
+    for (final device in [a, b]) {
+      await device.repo.capture();
+      expect(await device.repo.conflicts(), isEmpty);
+    }
+    for (final (i, preset) in presets.indexed) {
+      final received = await stores[1 - i].get(preset.id);
+      expect(received?.name, 'Renamed $i');
+      expect(received!.promptsById['main']!.content == preset.text, isTrue);
+      final heads = <String>[];
+      for (final device in [a, b]) {
+        final history = await device.local.rows(
+          "SELECT hash FROM lan_revisions WHERE kind='plugin_presets' AND entity_id=?",
+          [preset.document],
+        );
+        expect(history, hasLength(2));
+        heads.add(
+          history.singleWhere((r) => r['hash'] != firstHeads[i])['hash']
+              as String,
+        );
+        expect(
+          await device.local.rows('SELECT * FROM lan_media_queue'),
+          isEmpty,
+        );
+      }
+      expect(heads[0], heads[1]);
+    }
+  });
+
+  test(
+    'invalid external body never commits and a verified retry is reused',
+    () async {
+      const body = '{"name":"preset"}';
+      final digest = cloudObjectId(body);
+      const filename = 'integrity.json';
+      final document = cloudObjectId('presets:$filename');
+      final revision = LanRevision(
+        kind: 'plugin_presets',
+        id: document,
+        vector: {'fixture': 1},
+        payload: {
+          'storage': 'file',
+          'root': 'presets',
+          'path': filename,
+          'json_value_media': 'aicove-media://$digest',
+          'json_value_bytes': body.length,
+          'json_value_sha256': digest,
+        },
+        mediaIds: [digest],
+      );
+      final peers = LanPeerStore(LanMemoryCredentials(), loopback: true);
+      var corrupt = true, metadataCalls = 0, chunkCalls = 0;
+      final source = LanTransport(
+        'fixture',
+        peers,
+        (_, request) async {
+          switch (request['method']) {
+            case 'media':
+              metadataCalls++;
+              return {
+                'asset': {
+                  'media_version': 1,
+                  'media_id': digest,
+                  'mime_type': 'application/json',
+                  'byte_length': body.length,
+                  'created_at_ms': 0,
+                  'original_required': true,
+                  'original_blob': digest,
+                  'original_sha256': digest,
+                },
+              };
+            case 'chunk':
+              chunkCalls++;
+              return {
+                'offset': 0,
+                'length': body.length,
+                'bytes': base64Encode(
+                  utf8.encode(
+                    corrupt ? body.replaceFirst('preset', 'broken') : body,
+                  ),
+                ),
+              };
+            default:
+              throw StateError('Unexpected request ${request['method']}');
+          }
+        },
+        () {},
+        loopback: true,
+        preferredPort: 0,
+      );
+      await source.start();
+      addTearDown(source.stop);
+      await sb.invite();
+      await source.pair(sb.state.invitation!, 'integrity fixture');
+      await sb.approve('fixture');
+      final peer = peers.peers['b']!..approved = true;
+      Future<Map<String, dynamic>> send([LanRevision? r]) => source.rpc(peer, {
+        'method': 'put',
+        'revision': (r ?? revision).toJson(),
+      });
+
+      await expectLater(
+        send(),
+        throwsA(
+          isA<LanSyncFailure>().having(
+            (e) => e.message,
+            'message',
+            contains('完整校验失败'),
+          ),
+        ),
+      );
+      expect(chunkCalls, 1);
+      expect(await b.local.read('plugin_presets', document), isNull);
+      expect(await b.repo.missing([revision.hash]), [revision.hash]);
+      expect(await b.media.load(digest), isNull);
+      final original = File('${b.media.root.path}/assets/$digest/original.json');
+      expect(await original.exists(), isFalse);
+      expect(await b.local.rows('SELECT * FROM lan_media_queue'), isEmpty);
+
+      corrupt = false;
+      expect(await send(), {'received': true});
+      expect(await b.repo.missing([revision.hash]), isEmpty);
+      expect(
+        (await b.local.read('plugin_presets', document))?.payload['json_value'],
+        body,
+      );
+      expect(await b.local.rows('SELECT * FROM lan_media_queue'), isEmpty);
+      expect(await send(), {'received': true});
+      expect((metadataCalls, chunkCalls), (2, 2));
+
+      await original.delete();
+      final deletion = LanRevision(
+        kind: revision.kind,
+        id: revision.id,
+        vector: {'fixture': 2},
+        payload: revision.payload,
+        mediaIds: revision.mediaIds,
+        deleted: true,
+      );
+      expect(await send(deletion), {'received': true});
+      expect(await b.local.read('plugin_presets', document), isNull);
+      expect((metadataCalls, chunkCalls), (2, 2));
+    },
+  );
+
+  test(
+    'large settings resolve as a whole and keep device-local fields',
+    () async {
+      await pair();
+      final large = '配置' * (400 * 1024);
+      for (final (index, device) in [a, b].indexed) {
+        await saveCloudPreference(
+          device.local.preferences,
+          cloudUiModelsKey,
+          jsonEncode({
+            'model': '$index:$large',
+            'choice-$index': true,
+            'user_name': 'device-$index',
+          }),
+        );
+      }
+      await sa.synchronize();
+      final conflict = (await a.repo.conflicts()).single;
+      expect(conflict, hasLength(2));
+      final chosen = conflict.singleWhere((r) => r.vector.containsKey('b'));
+      expect(chosen.payload, contains('json_value_media'));
+      final preview = conflict.map((r) => r.hash).toList();
+      await sa.resolve([(chosen, preview)]);
+      expect(sa.state.error, isNull);
+      await sa.synchronize();
+      for (final (index, device) in [a, b].indexed) {
+        expect(await device.repo.conflicts(), isEmpty);
+        final decoded =
+            jsonDecode(device.local.preferences.getString(cloudUiModelsKey)!)
+                as Map;
+        expect(decoded['model'] == '1:$large', isTrue);
+        expect(decoded['choice-1'], isTrue);
+        expect(decoded, isNot(contains('choice-0')));
+        expect(decoded['user_name'], 'device-$index');
+      }
+    },
+  );
+
   test(
     'sending-only and unrelated table notifications do not start rounds',
     () async {

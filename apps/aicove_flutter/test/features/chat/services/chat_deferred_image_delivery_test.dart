@@ -370,7 +370,7 @@ void main() {
   });
 
   test(
-    'direct prompt snapshot failure retains the existing text fallback',
+    'direct prompt snapshot failure retains a pathless image',
     () async {
       final raw = Message(
         id: 'raw',
@@ -395,7 +395,11 @@ void main() {
             ttsEnabled: false,
             fallbackFailedMedia: true,
           );
-      expect(messages.single.displayText, '[图片：direct scene]');
+      expect(messages.single.displayText, '[图片]');
+      final image = messages.single.images.single;
+      expect(image.status, BlockStatus.error);
+      expect(image.prompt, 'direct scene');
+      expect(image.localPath, isNull);
     },
   );
 

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
 
+import 'package:shared_preferences/shared_preferences.dart';
+
 import 'package:aicove_flutter/src/core/database/database.dart' as db;
 import 'package:aicove_flutter/src/core/database/database_provider.dart';
 import 'package:aicove_flutter/src/core/database/repositories/repositories.dart';
@@ -183,7 +185,7 @@ void main() {
     });
   }
 
-  test('cached media persists its stable text anchor before plugins', () async {
+  test('cached media remains private until plugins finish', () async {
     final original = trigger().copyWith(
       cachedContent: '早安<image>月亮</image>',
       preparedAt: DateTime.now(),
@@ -196,28 +198,31 @@ void main() {
     );
     final send =
         fixture.container.read(chatSendServiceProvider) as _CountingSend;
-    db.Message? anchorDuringPreparation;
+    final id = 'bg_trigger_${original.id}';
+    final prefs = await SharedPreferences.getInstance();
     final cache = fixture.container.read(conversationTimelineCacheProvider);
     await cache.loadCachedMessages(fixture.conversation.id);
     send.beforeProjection = () async {
-      expect(
-        cache
-            .peekWindow(conversationId: fixture.conversation.id, limit: 10)!
-            .messages
-            .single
-            .displayText,
-        '早安',
-      );
-      anchorDuringPreparation = await fixture.container
-          .read(messageRepositoryProvider)
-          .getById('bg_trigger_${original.id}');
+      entered.complete();
+      await release.future;
     };
-    final result = await fixture.container
+    final sending = fixture.container
         .read(autoReplyDispatchServiceProvider)
         .dispatchTrigger(original, claimToken: token);
-    expect(result.success, isTrue);
-    expect(anchorDuringPreparation, isNotNull);
-    final payload = jsonDecode(anchorDuringPreparation!.rawPayload!) as Map;
+    await entered.future.timeout(const Duration(seconds: 5));
+    expect(
+      cache
+          .peekWindow(conversationId: fixture.conversation.id, limit: 10)!
+          .messages,
+      isEmpty,
+    );
+    expect(
+      await fixture.container.read(messageRepositoryProvider).getById(id),
+      isNull,
+    );
+    final draft =
+        jsonDecode(prefs.getString('local.bg_pending_delivery.$id')!) as Map;
+    final payload = draft['rawPayload'] as Map;
     expect(payload['proactive'], true);
     expect(
       payload['bg_origin_device_id'],
@@ -225,14 +230,17 @@ void main() {
     );
     expect(
       (await claims.stateOf(original.id) as AutoReplyClaimDelivered).messageId,
-      anchorDuringPreparation!.id,
+      id,
     );
+    release.complete();
+    expect((await sending).success, true);
+    expect(prefs.containsKey('local.bg_pending_delivery.$id'), false);
     final finalRow =
         (await fixture.container
                 .read(messageRepositoryProvider)
                 .getAllByConversationOrderedStable(fixture.conversation.id))
             .single;
-    expect(finalRow.id, anchorDuringPreparation!.id);
+    expect(finalRow.id, id);
     expect(jsonDecode(finalRow.rawPayload!)['bg_reprocessed'], true);
     expect(
       (await fixture.container
@@ -250,6 +258,67 @@ void main() {
     );
     expect(send.projections, 1);
   });
+
+  for (final change in ['new_user', 'cancel', 'elapsed_window']) {
+    test(
+      'claimed media rechecks context but not elapsed time: $change',
+      () async {
+        final original = trigger().copyWith(
+          manual: false,
+          cachedContent: '早安<image>月亮</image>',
+          preparedAt: DateTime.now(),
+        );
+        await storage.saveTriggers([original]);
+        final token = await AutoReplyClaimStore(
+          fixture.database,
+        ).tryClaim(triggerId: original.id, claimedBy: 'alarm');
+        final send =
+            fixture.container.read(chatSendServiceProvider) as _CountingSend;
+        send.beforeProjection = () async {
+          if (change == 'new_user') {
+            await fixture.database
+                .into(fixture.database.messages)
+                .insert(
+                  db.MessagesCompanion.insert(
+                    id: 'user',
+                    role: 'user',
+                    conversationId: original.conversationId,
+                    content: '我在',
+                    createdAt: DateTime.now().millisecondsSinceEpoch,
+                  ),
+                );
+          } else {
+            await storage.saveTriggers([
+              change == 'cancel'
+                  ? original.copyWith(status: AutoReplyTriggerStatus.paused)
+                  : original.copyWith(
+                      plannedFireAt: DateTime.now().subtract(
+                        const Duration(hours: 3),
+                      ),
+                    ),
+            ]);
+          }
+        };
+        final result = await fixture.container
+            .read(autoReplyDispatchServiceProvider)
+            .dispatchTrigger(original, claimToken: token);
+        expect(send.projections, 1);
+        final delivered = change == 'elapsed_window';
+        expect(result.success, delivered);
+        expect(
+          (await fixture.database.select(fixture.database.messages).get())
+              .where((m) => m.role == 'assistant'),
+          hasLength(delivered ? 1 : 0),
+        );
+        expect(
+          (await SharedPreferences.getInstance()).containsKey(
+            'local.bg_pending_delivery.bg_trigger_${original.id}',
+          ),
+          false,
+        );
+      },
+    );
+  }
 
   test('lost claim never runs delivery processors', () async {
     final original = trigger();
@@ -269,7 +338,7 @@ void main() {
     );
   });
 
-  test('media processing failure preserves the delivered anchor', () async {
+  test('media processing failure delivers a retryable snapshot', () async {
     final original = trigger().copyWith(
       cachedContent: '早安<image>月亮</image>',
       preparedAt: DateTime.now(),
@@ -298,10 +367,7 @@ void main() {
         .read(messageRepositoryProvider)
         .getAllByConversationOrderedStable(fixture.conversation.id);
     expect(messages.single.id, 'bg_trigger_${original.id}');
-    expect(
-      jsonDecode(messages.single.rawPayload!)['bg_reprocessed'],
-      isNot(true),
-    );
+    expect(jsonDecode(messages.single.rawPayload!)['bg_reprocessed'], false);
   });
 
   test('写入前检查通过后、发布前被暂停，不写入消息', () async {

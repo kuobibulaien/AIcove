@@ -469,7 +469,7 @@ class LanRepository {
                 await _save(chosen);
                 final payload = chosen.deleted
                     ? chosen.payload
-                    : await codec.decode(kind, chosen.payload);
+                    : await _decode(chosen);
                 final chosenFingerprint = await _fingerprint(
                   chosen.deleted ? null : CloudLocalDocument(kind, id, payload),
                   kind,
@@ -627,6 +627,11 @@ class LanRepository {
             'entity_id': item['entity_id'],
             'revision': item['revision'],
             'errorType': e.runtimeType.toString(),
+            if (e
+                case LanSyncFailure(:final message) ||
+                    CloudSyncFailure(:final message) ||
+                    FormatException(:final message))
+              'reason': message,
           },
         );
         await local.execute(
@@ -966,6 +971,19 @@ class LanRepository {
     );
   }
 
+  Future<Map<String, dynamic>> _decode(LanRevision revision) async {
+    final payload = await codec.decode(revision.kind, revision.payload);
+    if (revision.kind == 'settings' &&
+        payload['key'] == cloudUiModelsKey &&
+        revision.payload.containsKey('json_value_media')) {
+      final value = payload['json_value'];
+      if (value is! String || jsonDecode(value) is! Map) {
+        throw const LanSyncFailure('通用设置格式无效');
+      }
+    }
+    return payload;
+  }
+
   Future<List<LanRevision>> _pendingHeads(String kind, String id) async {
     final rows = await local.rows(
       r"SELECT hash,document_json FROM lan_pending_deletions WHERE json_extract(document_json,'$.kind')=? AND json_extract(document_json,'$.entity_id')=?",
@@ -1288,7 +1306,7 @@ class LanRepository {
             }
             final payload = chosen.deleted
                 ? chosen.payload
-                : await codec.decode(chosen.kind, chosen.payload);
+                : await _decode(chosen);
             await local.execute('UPDATE lan_state SET suspended=1 WHERE id=1');
             await local.execute(
               'UPDATE cloud_client_state SET suspended=1 WHERE id=1',
@@ -1521,11 +1539,17 @@ class LanRepository {
           throw const LanSyncFailure('这张角色卡仍有聊天，请先选择聊天删除版本，或采用保留角色的版本');
         }
         var payload = Map<String, dynamic>.from(chosen.payload);
+        final externalSetting =
+            !chosen.deleted &&
+                kind == 'settings' &&
+                payload.containsKey('json_value_media')
+            ? await _decode(chosen)
+            : null;
         if (lanSettingKinds.contains(kind) && !chosen.deleted) {
           final fields = kind == 'settings'
               ? cloudPreferenceFields(
                   payload['key'] as String,
-                  payload['json_value'],
+                  (externalSetting ?? payload)['json_value'],
                 )
               : (Map<String, dynamic>.from(payload['row'] as Map)
                   ..remove('id')
@@ -1546,10 +1570,12 @@ class LanRepository {
             // A legacy head may carry device-local General fields; the
             // resolution is a new revision and must not re-publish them.
             final key = payload['key'] as String;
-            payload['json_value'] = projectCloudPreference(
-              key,
-              payload['json_value'],
-            );
+            if (externalSetting == null) {
+              payload['json_value'] = projectCloudPreference(
+                key,
+                payload['json_value'],
+              );
+            }
             if (key == cloudUiModelsKey) {
               fieldsToStamp.removeAll(localGeneralSettings);
             }
@@ -1582,7 +1608,9 @@ class LanRepository {
         );
         final decoded = chosen.deleted
             ? payload
-            : await codec.decode(kind, payload);
+            : externalSetting == null
+            ? await codec.decode(kind, payload)
+            : {...externalSetting, 'setting_times': payload['setting_times']};
         await local.execute('UPDATE lan_state SET suspended=1 WHERE id=1');
         await local.execute(
           'UPDATE cloud_client_state SET suspended=1 WHERE id=1',

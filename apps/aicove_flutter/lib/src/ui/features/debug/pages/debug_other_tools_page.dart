@@ -37,28 +37,19 @@ class DebugOtherToolsPage extends StatelessWidget {
               margin: const EdgeInsets.symmetric(horizontal: 16),
               children: [
                 MoeSettingsRow(
-                  icon: Icons.download_outlined,
                   label: '诊断导出与电脑读取',
-                  subtitle: 'Release 可用，一键导出或连接 Agent',
-                  trailingType: MoeSettingsRowTrailing.chevron,
                   onTap: () => Navigator.of(context).push(
                     ParallaxSlidePageRoute(page: const DiagnosticAccessPage()),
                   ),
                 ),
                 MoeSettingsRow(
-                  icon: Icons.widgets_outlined,
                   label: 'UI 组件库',
-                  subtitle: '查看所有公共组件',
-                  trailingType: MoeSettingsRowTrailing.chevron,
                   onTap: () => Navigator.of(
                     context,
                   ).push(ParallaxSlidePageRoute(page: const UiGalleryPage())),
                 ),
                 MoeSettingsRow(
-                  icon: Icons.monitor_heart_outlined,
                   label: '流式监控',
-                  subtitle: '查看流式尝试/成功/回退统计',
-                  trailingType: MoeSettingsRowTrailing.chevron,
                   onTap: () => Navigator.of(context).push(
                     ParallaxSlidePageRoute(
                       page: const StreamMonitorDebugPage(),
@@ -66,14 +57,10 @@ class DebugOtherToolsPage extends StatelessWidget {
                   ),
                 ),
                 MoeSettingsRow(
-                  icon: Icons.network_check_outlined,
                   label: '网络诊断',
-                  subtitle: '测试 URL 连通性（内置简易 curl）',
-                  trailingType: MoeSettingsRowTrailing.chevron,
                   onTap: () => Navigator.of(context).push(
                     ParallaxSlidePageRoute(page: const NetworkDiagnosticPage()),
                   ),
-                  showDivider: false,
                 ),
               ],
             ),

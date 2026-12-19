@@ -144,11 +144,12 @@ class StickerLibrary {
   }();
 
   /// 读盘失败（如测试环境没有平台目录）时保留内置表情，不阻断聊天。
-  static Future<void> ensureLoaded() async {
+  static Future<void> ensureLoaded({bool requireLibrary = false}) async {
     try {
       await shared;
     } catch (error) {
       _shared = null;
+      if (requireLibrary) rethrow;
       debugPrint('[StickerLibrary] 用户表情包库加载失败，仅使用内置表情：$error');
     }
   }

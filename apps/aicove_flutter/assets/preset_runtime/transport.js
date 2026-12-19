@@ -564,7 +564,24 @@ const __presetHost = (() => {
   function install(input, failed) {
     storage = {...input.storage}; session = {}; listeners = new Map(); writes = []; context = {failed}; beginEvaluation();
     hostInput={...input,regexes:copy(input.regexes || input.extensions?.regex_scripts || [])}; chat=[]; chatSources.clear(); activeTools.clear(); responseCache.clear(); actionCache.clear(); scriptInfo.clear(); modules.clear();
-    preset={...copy(input.preset || {}),prompts:copy(input.prompts || input.preset?.prompts || []),extensions:copy(input.extensions || input.preset?.extensions || {})};
+    const extensions = copy(input.extensions || input.preset?.extensions || {});
+    if (input.config && typeof input.config === 'object' && Object.keys(input.config).length && extensions.SPreset === undefined) {
+      extensions.SPreset = copy(input.config);
+    }
+    if (Array.isArray(input.scripts) && input.scripts.length) {
+      if (Array.isArray(extensions.tavern_helper)) {
+        if (!extensions.tavern_helper.some(pair => Array.isArray(pair) && pair[0] === 'scripts')) {
+          extensions.tavern_helper.push(['scripts', copy(input.scripts)]);
+        }
+      } else if (extensions.tavern_helper && typeof extensions.tavern_helper === 'object') {
+        if (extensions.tavern_helper.scripts === undefined) {
+          extensions.tavern_helper.scripts = copy(input.scripts);
+        }
+      } else if (extensions.tavern_helper === undefined) {
+        extensions.tavern_helper = {scripts: copy(input.scripts)};
+      }
+    }
+    preset={...copy(input.preset || {}),prompts:copy(input.prompts || input.preset?.prompts || []),extensions};
     presetName=input.presetName || input.name || ''; streamingProcessor={isFinished:true,isStopped:false,abortController:{signal:{aborted:false}}}; executedScripts=false;
     const eventTypes = new Proxy(Object.fromEntries(eventNames.map(x=>[x,x])), {get:(target,key)=>target[key] ?? key});
     const random = input.random?.length ? input.random : [73,129,37,251]; let randomOffset = 0;

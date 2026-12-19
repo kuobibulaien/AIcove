@@ -118,6 +118,34 @@ class PresetRecipeImportController extends AsyncNotifier<void> {
         .previewSource(source, sourceFileName: sourceFileName);
   }
 
+  Future<SillyTavernPreset> previewSourceAsync(
+    String source, {
+    required String sourceFileName,
+  }) {
+    return ref
+        .read(sillyTavernPresetStoreProvider)
+        .previewSourceAsync(source, sourceFileName: sourceFileName);
+  }
+
+  Future<SillyTavernPreset> importParsedPreset(
+    SillyTavernPreset parsed, {
+    bool? regexAuthorized,
+  }) async {
+    state = const AsyncLoading();
+    try {
+      final preset = await ref
+          .read(sillyTavernPresetStoreProvider)
+          .importParsedPreset(parsed, regexAuthorized: regexAuthorized);
+      ref.invalidate(presetRecipeListProvider);
+      ref.invalidate(presetRecipeProvider(preset.id));
+      state = const AsyncData(null);
+      return preset;
+    } catch (error, stackTrace) {
+      state = AsyncError(error, stackTrace);
+      rethrow;
+    }
+  }
+
   Future<SillyTavernPreset> importSource(
     String source, {
     required String sourceFileName,

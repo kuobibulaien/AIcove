@@ -145,7 +145,7 @@ class _AgentImageApiSupport {
         'flowMode': normalizedFlowMode,
       'provider': normalizedProvider,
       'model': model,
-      'baseUrl': baseUrl,
+      'host': Uri.tryParse(baseUrl)?.host,
       'timeoutMs': timeout.inMilliseconds,
       'width': width,
       'height': height,
@@ -210,7 +210,7 @@ class _AgentImageApiSupport {
               'adapter': adapter.name,
               'durationMs': durationMs,
               'phase': 'adapter_generate',
-              'error': e.toString(),
+              'errorType': e.runtimeType.toString(),
             },
           );
           rethrow;
@@ -366,7 +366,7 @@ class _AgentImageApiSupport {
         'flowMode': normalizedFlowMode,
       'provider': provider,
       'model': model,
-      'endpoint': endpoint,
+      'host': Uri.tryParse(endpoint)?.host,
       'timeoutMs': timeout.inMilliseconds,
       'width': effectiveWidth,
       'height': effectiveHeight,
@@ -469,8 +469,6 @@ class _AgentImageApiSupport {
             'durationMs': durationMs,
             'contentType': contentType,
             'bodyBytes': bytes.length,
-            'friendlyError': friendlyError,
-            'errorBodyPreview': ApiLogger.safeSnippet(errorBody, max: 800),
           },
         );
         throw Exception(friendlyError);
@@ -559,7 +557,7 @@ class _AgentImageApiSupport {
           ...baseMetadata,
           'phase': phase,
           'durationMs': durationMs,
-          'error': e.toString(),
+          'errorType': e.runtimeType.toString(),
         },
       );
       rethrow;
@@ -596,7 +594,7 @@ class _AgentImageApiSupport {
           ...baseMetadata,
           'phase': phase,
           'durationMs': durationMs,
-          'error': e.toString(),
+          'errorType': e.runtimeType.toString(),
         },
       );
       rethrow;

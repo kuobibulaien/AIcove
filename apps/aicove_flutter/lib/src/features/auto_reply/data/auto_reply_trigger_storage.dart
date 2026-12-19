@@ -10,7 +10,7 @@ const _triggerStoreKey = 'aicove.auto_triggers.v1';
 const _triggerLogStoreKey = 'aicove.auto_trigger_logs.v1';
 
 class AutoReplyTriggerStorage {
-  Future<List<AutoReplyTrigger>> loadTriggers() async {
+  Future<List<AutoReplyTrigger>> loadTriggers({bool strict = false}) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.reload();
     final raw = prefs.getString(_triggerStoreKey);
@@ -35,7 +35,9 @@ class AutoReplyTriggerStorage {
           return t;
         }).toList();
       }
-    } catch (_) {}
+    } catch (_) {
+      if (strict) rethrow;
+    }
     return const [];
   }
 

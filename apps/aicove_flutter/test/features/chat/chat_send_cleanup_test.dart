@@ -33,6 +33,15 @@ class _Activity extends AnalyzerScheduler {
   @override
   Future<void> refreshFromStorage() async {}
   @override
+  Future<void> recordUserSendStarted({
+    required String conversationId,
+    required String? messageId,
+    required DateTime occurredAt,
+  }) async {
+    if (fail) throw StateError('activity failed');
+  }
+
+  @override
   Future<void> handleUserMessageActivity({
     required String conversationId,
     required String? messageId,

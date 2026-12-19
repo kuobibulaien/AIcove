@@ -179,12 +179,14 @@ class MessageRepository {
   Future<List<String>> recoverInterruptedUserMessages(
     String conversationId, {
     required bool Function(String messageId) isActiveSend,
+    Set<String> localDeadSendIds = const <String>{},
   }) {
     return _db.transaction(() async {
       final table = _db.messages;
       final cutoff = _now()
           .subtract(kInterruptedSendRecoveryThreshold)
           .millisecondsSinceEpoch;
+      final hasLocalDead = localDeadSendIds.isNotEmpty;
       final candidates =
           await (_db.selectOnly(table)
                 ..addColumns([table.id, table.role])
@@ -192,7 +194,11 @@ class MessageRepository {
                   table.conversationId.equals(conversationId) &
                       table.role.isIn(const ['user', 'assistant']) &
                       table.status.equals('sending') &
-                      table.createdAt.isSmallerThanValue(cutoff) &
+                      (hasLocalDead
+                          ? (table.createdAt.isSmallerThanValue(cutoff) |
+                                (table.role.equals('user') &
+                                    table.id.isIn(localDeadSendIds)))
+                          : table.createdAt.isSmallerThanValue(cutoff)) &
                       table.deletedAt.isNull() &
                       table.replacedBy.isNull(),
                 ))
@@ -215,12 +221,15 @@ class MessageRepository {
         if (isActiveSend(id)) continue;
         final isAssistant = row.read(table.role) == 'assistant';
         if (isAssistant && id == contextStartMessageId) continue;
+        final isLocalDeadUser = !isAssistant && localDeadSendIds.contains(id);
         final changed =
             await (_db.update(table)..where(
                   (t) =>
                       t.id.equals(id) &
                       t.status.equals('sending') &
-                      t.createdAt.isSmallerThanValue(cutoff) &
+                      (isLocalDeadUser
+                          ? const Constant(true)
+                          : t.createdAt.isSmallerThanValue(cutoff)) &
                       t.deletedAt.isNull() &
                       t.replacedBy.isNull(),
                 ))

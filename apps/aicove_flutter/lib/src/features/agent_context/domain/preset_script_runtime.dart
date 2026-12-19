@@ -41,6 +41,59 @@ class PresetScriptSnapshot {
     }
   }
 
+  /// Minimal input needed by `spreset.js` (`init` only reads config/macros/activeIds).
+  Map<String, dynamic> get spresetInput {
+    final input = rawJson;
+    return <String, dynamic>{
+      'config': input['config'] is Map ? input['config'] : const {},
+      'macros': input['macros'] is Map ? input['macros'] : const {},
+      'activeIds': input['activeIds'] is List ? input['activeIds'] : const [],
+    };
+  }
+
+  /// Compacted input for `transport.js`: avoids duplicating `SPreset` and
+  /// `tavern_helper.scripts` (and drops disabled script blobs) when passing
+  /// large presets into QuickJS. `transport.js` restores enabled entries into
+  /// `preset.extensions` transparently.
+  Map<String, dynamic> get transportInput {
+    final input = rawJson;
+    final hasScripts =
+        input['scripts'] is List && (input['scripts'] as List).isNotEmpty;
+    final rawExtensions = input['extensions'];
+    return <String, dynamic>{
+      ...input,
+      if (rawExtensions is Map) 'extensions': _compactExtensions(rawExtensions),
+      if (!hasScripts) 'prompts': const <Map<String, dynamic>>[],
+    };
+  }
+
+  static Map<String, dynamic> _compactExtensions(Map extensions) {
+    final result = <String, dynamic>{};
+    for (final entry in extensions.entries) {
+      final key = entry.key.toString();
+      if (key == 'SPreset') continue;
+      if (key == 'tavern_helper') {
+        final rawHelper = entry.value;
+        if (rawHelper is Map) {
+          final compacted = Map<String, dynamic>.from(rawHelper)
+            ..remove('scripts');
+          result[key] = compacted;
+        } else if (rawHelper is List) {
+          result[key] = [
+            for (final pair in rawHelper)
+              if (!(pair is List && pair.isNotEmpty && pair.first == 'scripts'))
+                pair,
+          ];
+        } else {
+          result[key] = rawHelper;
+        }
+        continue;
+      }
+      result[key] = entry.value;
+    }
+    return result;
+  }
+
   static List<Map<String, dynamic>> _enabledScripts(dynamic extensions) {
     final rawHelper = extensions is Map ? extensions['tavern_helper'] : null;
     final helper = rawHelper is List

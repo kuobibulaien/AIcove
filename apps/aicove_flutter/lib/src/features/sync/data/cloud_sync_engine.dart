@@ -22,6 +22,7 @@ class CloudProgress {
     this.completed = 0,
     this.pending = 0,
     this.conflicts = 0,
+    this.quarantined = 0,
     this.error,
     this.confirmedMessages = 0,
     this.totalMessages = 0,
@@ -30,7 +31,7 @@ class CloudProgress {
   });
   final String message;
   final bool busy, enabled;
-  final int completed, pending, conflicts;
+  final int completed, pending, conflicts, quarantined;
   final String? error;
   final int confirmedMessages, totalMessages, uploadedFiles, uploadedBytes;
 }
@@ -78,6 +79,7 @@ class CloudSyncEngine {
       _uploadedFiles = 0,
       _uploadedBytes = 0;
   final _uploaded = <String>{};
+  final _deferredBodies = <int>{};
 
   void _report(CloudProgress progress) => onProgress?.call(
     CloudProgress(
@@ -87,6 +89,7 @@ class CloudSyncEngine {
       completed: progress.completed,
       pending: progress.pending,
       conflicts: progress.conflicts,
+      quarantined: progress.quarantined,
       error: progress.error,
       confirmedMessages: _confirmedMessages,
       totalMessages: _totalMessages,
@@ -117,6 +120,7 @@ class CloudSyncEngine {
   Future<void> synchronize({bool pollOnly = false}) async {
     if (_running || _closed) return;
     _running = true;
+    _deferredBodies.clear();
     _completed = _confirmedMessages = _totalMessages = _uploadedFiles =
         _uploadedBytes = 0;
     try {
@@ -153,6 +157,7 @@ class CloudSyncEngine {
           status['cursor'] == state['cursor'] &&
           (await local.rows('''SELECT 1 FROM cloud_dirty
             UNION ALL SELECT 1 FROM cloud_outbox
+            UNION ALL SELECT 1 FROM cloud_quarantine WHERE kind IN ('settings','plugin_presets')
             UNION ALL SELECT 1 FROM cloud_inbox LIMIT 1''')).isEmpty) {
         _startMediaTransfer();
         return;
@@ -189,7 +194,15 @@ class CloudSyncEngine {
           'UPDATE cloud_client_state SET initialized=1 WHERE id=1',
         );
       }
-      // Retry a previously frozen operation before reading remote changes.
+      // Files have no SQLite trigger. Detect edits before replaying a frozen
+      // operation, even if its previous HTTP response never arrived.
+      await local.captureExternal(trackSettingTimes: _settingTimes);
+      // Supersede only leftovers from previous rounds. Once this round
+      // freezes a value and its clocks, an in-flight edit belongs to the
+      // next revision; its dirty marker survives the first receipt.
+      await local.execute('''DELETE FROM cloud_outbox AS o WHERE EXISTS (
+        SELECT 1 FROM cloud_dirty d WHERE d.kind=o.kind AND d.entity_id=o.entity_id
+          AND d.revision>o.revision)''');
       await _sendOutbox();
       await local.prepareMessageSnapshots(
         onProgress: (done, total) {
@@ -203,7 +216,6 @@ class CloudSyncEngine {
         },
       );
       await local.prepareSchemaFingerprints();
-      await local.captureExternal(trackSettingTimes: _settingTimes);
       await local.pruneUnchangedReceiverEdits(trackSettingTimes: _settingTimes);
       if (_indexedRead && (await local.state())['mode'] == 'receive') {
         final window = await local.rows(
@@ -266,7 +278,7 @@ class CloudSyncEngine {
                 'SELECT COUNT(*) AS n FROM cloud_versions WHERE conflict_id IS NOT NULL',
               )).single['n']
               as int;
-      _report(
+      await _reportSettled(
         CloudProgress(
           conflicts > 0
               ? '有 $conflicts 项同时修改，两个版本均已保留'
@@ -298,6 +310,33 @@ class CloudSyncEngine {
     } finally {
       _running = false;
     }
+  }
+
+  Future<void> _reportSettled(CloudProgress progress) async {
+    final count =
+        (await local.rows(
+              'SELECT COUNT(*) AS n FROM cloud_quarantine',
+            )).single['n']
+            as int;
+    final pendingBodies = _deferredBodies.length;
+    if (count == 0 && pendingBodies == 0) {
+      _report(progress);
+      return;
+    }
+    _report(
+      CloudProgress(
+        [
+          if (progress.conflicts > 0) progress.message,
+          if (count > 0) '有 $count 项未能上传，已保留在本机，修改后会自动重试',
+          if (pendingBodies > 0) '有 $pendingBodies 项配置等待重新下载',
+        ].join('；'),
+        quarantined: count,
+        completed: progress.completed,
+        pending: progress.pending + pendingBodies,
+        conflicts: progress.conflicts,
+        enabled: progress.enabled,
+      ),
+    );
   }
 
   Future<Map<String, dynamic>> previewConflicts() async {
@@ -525,7 +564,12 @@ class CloudSyncEngine {
     // message history. Each payload is read separately when its turn arrives.
     final ordered = await local.rows(
       r"""SELECT seq,kind,entity_id,
-      json_extract(document_json,'$.deleted') AS deleted FROM cloud_inbox
+      json_extract(document_json,'$.deleted') AS deleted,
+      CASE WHEN kind IN ('settings','plugin_presets') THEN
+        json_type(document_json,'$.payload.json_value_media') IS NOT NULL
+        OR json_type(document_json,'$.payload.json_value_bytes') IS NOT NULL
+        OR json_type(document_json,'$.payload.json_value_sha256') IS NOT NULL
+      END AS external_body FROM cloud_inbox
       WHERE seq IN (SELECT MAX(seq) FROM cloud_inbox GROUP BY kind,entity_id)""",
     );
     if (sequences != null) {
@@ -557,6 +601,11 @@ class CloudSyncEngine {
                 (document['payload'] as Map)['row'] is! Map) {
               continue;
             }
+            // A stored conflict receipt may reference an original this
+            // device never downloaded. The actual inbox owns that transfer.
+            if ((document['payload'] as Map).containsKey('json_value_media')) {
+              continue;
+            }
             if (await _acceptMatchingInboxEdit(document)) {
               ordered.removeWhere(
                 (pending) =>
@@ -586,10 +635,47 @@ class CloudSyncEngine {
     final candidates = ordered
         .where((row) => row['kind'] != 'media_assets')
         .toList();
-    for (var offset = 0; offset < candidates.length; offset += 64) {
+    for (var offset = 0; offset < candidates.length;) {
+      // Bound peak memory to one external original, not 64 x 128 MiB.
+      final start = offset++;
+      final first = candidates[start];
+      Map<String, dynamic>? prepared;
+      String? beforeDownload;
+      if (first['external_body'] == 1) {
+        final seq = first['seq'] as int;
+        if (_deferredBodies.contains(seq)) continue;
+        final document = await _inboxDocument(first);
+        final payload = Map<String, dynamic>.from(document['payload'] as Map);
+        if (document['deleted'] == true) {
+          // Tombstones may retain the previous body for restore. Deletion
+          // requires only the validated storage key or relative file path.
+          prepared = payload;
+        } else {
+          _checkOpen();
+          beforeDownload = (await local.read(
+            first['kind'] as String,
+            first['entity_id'] as String,
+          ))?.localJson;
+          try {
+            final id = CloudMediaCodec.externalBodyId(payload)!;
+            await media.original(id, allowDownload: true);
+            prepared = await codec.decode(first['kind'] as String, payload);
+          } on Exception {
+            // Leave this sequence durable; later documents are independent.
+            _deferredBodies.add(seq);
+            continue;
+          }
+        }
+      } else {
+        while (offset < candidates.length &&
+            offset - start < 64 &&
+            candidates[offset]['external_body'] != 1) {
+          offset++;
+        }
+      }
       await cloudLocalWrite(
         () => local.db.transaction(() async {
-          for (final row in candidates.skip(offset).take(64)) {
+          for (final row in candidates.getRange(start, offset)) {
             _checkOpen();
             final document = await _inboxDocument(row);
             final kind = document['kind'] as String,
@@ -620,7 +706,9 @@ class CloudSyncEngine {
                 continue;
               }
             }
-            if (await _acceptMatchingInboxEdit(document)) continue;
+            if (await _acceptMatchingInboxEdit(document, decoded: prepared)) {
+              continue;
+            }
             final known = await _version(kind, id);
             if (kind == '_conflicts' ||
                 (known != null &&
@@ -659,22 +747,28 @@ class CloudSyncEngine {
               continue;
             }
             if ((await local.rows(
-              'SELECT 1 FROM cloud_dirty WHERE kind=? AND entity_id=?',
+              '''SELECT 1 FROM cloud_dirty WHERE kind=?1 AND entity_id=?2
+                 UNION ALL SELECT 1 FROM cloud_quarantine WHERE kind=?1 AND entity_id=?2''',
               [kind, id],
             )).isNotEmpty) {
               continue;
             }
             final expected = await local.read(kind, id);
-            if (!initial &&
-                known != null &&
-                expected?.localJson != known['local_json']) {
+            if ((prepared != null &&
+                    document['deleted'] != true &&
+                    expected?.localJson != beforeDownload) ||
+                (!initial &&
+                    known != null &&
+                    expected?.localJson != known['local_json'])) {
               await local.mark(kind, id);
               continue;
             }
-            final payload = await codec.decode(
-              kind,
-              Map<String, dynamic>.from(document['payload'] as Map),
-            );
+            final payload =
+                prepared ??
+                await codec.decode(
+                  kind,
+                  Map<String, dynamic>.from(document['payload'] as Map),
+                );
             await cloudLocalWrite(
               () => local.db.transaction(() async {
                 // DB writers serialize behind this transaction. External files use a
@@ -740,7 +834,10 @@ class CloudSyncEngine {
   /// An old comparison baseline can disagree even when every current field is
   /// identical to the incoming version. Repair only exact matches, under the
   /// same database transaction, and never consume a frozen edit.
-  Future<bool> _acceptMatchingInboxEdit(Map<String, dynamic> document) async {
+  Future<bool> _acceptMatchingInboxEdit(
+    Map<String, dynamic> document, {
+    Map<String, dynamic>? decoded,
+  }) async {
     if (document['deleted'] == true || document['kind'] == '_conflicts') {
       return false;
     }
@@ -756,10 +853,12 @@ class CloudSyncEngine {
     }
     final current = await local.read(kind, id);
     if (current == null || current.isSendingMessage) return false;
-    final incoming = await codec.decode(
-      kind,
-      Map<String, dynamic>.from(document['payload'] as Map),
-    );
+    final incoming =
+        decoded ??
+        await codec.decode(
+          kind,
+          Map<String, dynamic>.from(document['payload'] as Map),
+        );
     await local.validateRowPayload(kind, id, incoming);
     Map<String, dynamic> content(Map<String, dynamic> payload) => {...payload}
       ..remove('client_schema')
@@ -939,7 +1038,7 @@ class CloudSyncEngine {
   Future<void> _sendOutbox() async {
     while (true) {
       final pending = await local.rows(
-        'SELECT op_id,kind,entity_id,revision,length(CAST(mutation_json AS BLOB)) AS bytes FROM cloud_outbox ORDER BY rowid LIMIT 100',
+        'SELECT op_id,kind,entity_id,revision,local_json,length(CAST(mutation_json AS BLOB)) AS bytes FROM cloud_outbox ORDER BY rowid LIMIT 100',
       );
       if (pending.isEmpty) return;
       // Keep requests below the server's byte limit even for large raw messages.
@@ -955,138 +1054,206 @@ class CloudSyncEngine {
         batch.add(row);
         size += bytes;
       }
-      final mutations = [
-        for (final row in batch)
-          jsonDecode(row['mutation_json'] as String) as Map<String, dynamic>,
-      ];
-      await _publishMediaBatch({
-        for (final mutation in mutations)
-          ...List<String>.from(mutation['media_ids'] as List? ?? []),
-      }, metadataOnly: true);
+      await _sendBatch(batch);
+    }
+  }
+
+  Future<void> _quarantine(
+    Map<String, dynamic> row,
+    String code,
+    String message,
+  ) async {
+    final key = [row['kind'], row['entity_id'], row['revision']];
+    // A writer can advance the revision while the request is in flight.
+    // In that case only discard this operation, not the newer edit.
+    await local.execute(
+      '''INSERT OR REPLACE INTO cloud_quarantine
+      (kind,entity_id,revision,op_id,code,message,quarantined_at_ms,local_json)
+      SELECT kind,entity_id,revision,?,?,?,?,? FROM cloud_dirty
+      WHERE kind=? AND entity_id=? AND revision=?''',
+      [
+        row['op_id'],
+        code,
+        message,
+        now().millisecondsSinceEpoch,
+        row['local_json'],
+        ...key,
+      ],
+    );
+    await local.execute(
+      'DELETE FROM cloud_dirty WHERE kind=? AND entity_id=? AND revision=?',
+      key,
+    );
+    await local.execute('DELETE FROM cloud_outbox WHERE op_id=?', [
+      row['op_id'],
+    ]);
+  }
+
+  Future<void> _sendBatch(List<Map<String, dynamic>> batch) async {
+    final mutations = [
+      for (final row in batch)
+        jsonDecode(row['mutation_json'] as String) as Map<String, dynamic>,
+    ];
+    final bodies = <String>{}, attachments = <String>{};
+    final Map<String, dynamic> response;
+    try {
+      for (final mutation in mutations) {
+        final ids = mutation['media_ids'];
+        if (ids is List) {
+          attachments.addAll(ids.whereType<String>().where(validMediaId));
+        }
+        final payload = mutation['payload'];
+        if (mutation['action'] != 'put' || payload is! Map<String, dynamic>) {
+          continue;
+        }
+        try {
+          final id = CloudMediaCodec.externalBodyId(payload);
+          if (id != null) bodies.add(id);
+        } on FormatException catch (error) {
+          throw CloudMutationRejected('invalid_mutation', error.message);
+        }
+      }
+      attachments.removeAll(bodies);
+      await _publishMediaBatch(bodies, original: true);
+      await _publishMediaBatch(attachments, metadataOnly: true);
       _checkOpen();
-      final response = await remote.post('push', {
+      response = await remote.post('push', {
         'protocol_version': 3,
         'epoch': _epoch,
         'device_id': media.deviceId,
         'mutations': mutations,
       });
-      final results = {
-        for (final result in response['results'] as List)
-          result['op_id']: result,
-      };
-      final mergedPayloads = <String, Map<String, dynamic>>{};
-      for (final row in batch) {
-        final result = results[row['op_id']];
-        if (result?['status'] == 'merged') {
-          mergedPayloads[row['op_id'] as String] = await codec.decode(
-            row['kind'] as String,
-            Map<String, dynamic>.from(result['document']['payload'] as Map),
-          );
-        }
+    } on CloudMutationRejected catch (error) {
+      if (batch.length == 1) {
+        await local.db.transaction(
+          () => _quarantine(batch.single, error.code, error.message),
+        );
+      } else {
+        final middle = batch.length ~/ 2;
+        await _sendBatch(batch.sublist(0, middle));
+        await _sendBatch(batch.sublist(middle));
       }
-      final appliedKinds = <String>{};
-      await cloudLocalWrite(
-        () => local.db.transaction(() async {
-          for (final row in batch) {
-            final result = results[row['op_id']];
-            if (result == null) {
-              throw const CloudSyncFailure('服务器未确认完整批次，稍后安全重试');
-            }
-            final conflict = result['status'] == 'conflict';
-            final document = Map<String, dynamic>.from(
-              result[conflict ? 'current' : 'document'] as Map,
+      return;
+    }
+    final results = {
+      for (final result in response['results'] as List) result['op_id']: result,
+    };
+    final mergedPayloads = <String, Map<String, dynamic>>{};
+    for (final row in batch) {
+      final result = results[row['op_id']];
+      if (result?['status'] == 'merged') {
+        mergedPayloads[row['op_id'] as String] = await codec.decode(
+          row['kind'] as String,
+          Map<String, dynamic>.from(result['document']['payload'] as Map),
+        );
+      }
+    }
+    final appliedKinds = <String>{};
+    await cloudLocalWrite(
+      () => local.db.transaction(() async {
+        for (final row in batch) {
+          final result = results[row['op_id']];
+          if (result == null) {
+            throw const CloudSyncFailure('服务器未确认完整批次，稍后安全重试');
+          }
+          if (result['status'] == 'rejected') {
+            await _quarantine(
+              row,
+              result['code'] as String? ?? 'invalid_mutation',
+              result['message'] as String? ?? '云端无法接收这条记录',
             );
-            final frozen =
-                (await local.rows(
-                      'SELECT local_json FROM cloud_outbox WHERE op_id=?',
-                      [row['op_id']],
-                    )).single['local_json']
-                    as String?;
-            var rememberedLocal = frozen;
-            final merged = mergedPayloads[row['op_id']];
-            if (merged != null) {
-              final deletedDuringUpload =
-                  frozen != null &&
-                  await local.read(
-                        row['kind'] as String,
-                        row['entity_id'] as String,
-                      ) ==
-                      null;
-              final payload = await _keepNewerLocalSettings(
-                row['kind'] as String,
-                row['entity_id'] as String,
-                merged,
-              );
-              await local.execute(
-                'UPDATE cloud_client_state SET suspended=1 WHERE id=1',
-              );
-              try {
-                if (!deletedDuringUpload) {
-                  await local.apply(
-                    row['kind'] as String,
-                    row['entity_id'] as String,
-                    payload,
-                    false,
-                  );
-                  appliedKinds.add(row['kind'] as String);
-                }
-                // Compare against the receipt, not the overlay containing an
-                // edit made during upload, or receiver pruning loses that edit.
-                final baseline = Map<String, dynamic>.from(merged)
-                  ..remove('setting_times_version')
-                  ..remove('setting_times');
-                if (baseline['storage'] == 'preference') {
-                  baseline['json_value'] = projectCloudPreference(
-                    baseline['key'] as String,
-                    baseline['json_value'],
-                  );
-                }
-                rememberedLocal = CloudLocalDocument(
-                  row['kind'] as String,
-                  row['entity_id'] as String,
-                  baseline,
-                ).localJson;
-              } finally {
-                await local.execute(
-                  'UPDATE cloud_client_state SET suspended=0 WHERE id=1',
-                );
-              }
-            } else if (!conflict &&
-                (document['payload'] as Map)['setting_times_version'] == 1 &&
-                (await local.read(
+            continue;
+          }
+          final conflict = result['status'] == 'conflict';
+          final document = Map<String, dynamic>.from(
+            result[conflict ? 'current' : 'document'] as Map,
+          );
+          final frozen = row['local_json'] as String?;
+          var rememberedLocal = frozen;
+          final merged = mergedPayloads[row['op_id']];
+          if (merged != null) {
+            final deletedDuringUpload =
+                frozen != null &&
+                await local.read(
                       row['kind'] as String,
                       row['entity_id'] as String,
-                    ))?.localJson ==
-                    frozen) {
-              // An identical receipt may already carry another device's clocks.
-              // Inherit them only while the frozen local value is still current.
-              await local.rememberSettingTimes(
+                    ) ==
+                    null;
+            final payload = await _keepNewerLocalSettings(
+              row['kind'] as String,
+              row['entity_id'] as String,
+              merged,
+            );
+            await local.execute(
+              'UPDATE cloud_client_state SET suspended=1 WHERE id=1',
+            );
+            try {
+              if (!deletedDuringUpload) {
+                await local.apply(
+                  row['kind'] as String,
+                  row['entity_id'] as String,
+                  payload,
+                  false,
+                );
+                appliedKinds.add(row['kind'] as String);
+              }
+              // Compare against the receipt, not the overlay containing an
+              // edit made during upload, or receiver pruning loses that edit.
+              final baseline = Map<String, dynamic>.from(merged)
+                ..remove('setting_times_version')
+                ..remove('setting_times');
+              if (baseline['storage'] == 'preference') {
+                baseline['json_value'] = projectCloudPreference(
+                  baseline['key'] as String,
+                  baseline['json_value'],
+                );
+              }
+              rememberedLocal = CloudLocalDocument(
                 row['kind'] as String,
                 row['entity_id'] as String,
-                Map<String, dynamic>.from(document['payload'] as Map),
+                baseline,
+              ).localJson;
+            } finally {
+              await local.execute(
+                'UPDATE cloud_client_state SET suspended=0 WHERE id=1',
               );
             }
-            await _remember(
-              document,
-              rememberedLocal,
-              conflict: result['conflict_id'] as String?,
+          } else if (!conflict &&
+              (document['payload'] as Map)['setting_times_version'] == 1 &&
+              (await local.read(
+                    row['kind'] as String,
+                    row['entity_id'] as String,
+                  ))?.localJson ==
+                  frozen) {
+            // An identical receipt may already carry another device's clocks.
+            // Inherit them only while the frozen local value is still current.
+            await local.rememberSettingTimes(
+              row['kind'] as String,
+              row['entity_id'] as String,
+              Map<String, dynamic>.from(document['payload'] as Map),
             );
-            await _acknowledge(document);
-            await local.execute(
-              'DELETE FROM cloud_dirty WHERE kind=? AND entity_id=? AND revision=?',
-              [row['kind'], row['entity_id'], row['revision']],
-            );
-            await local.execute('DELETE FROM cloud_outbox WHERE op_id=?', [
-              row['op_id'],
-            ]);
           }
-        }),
-      );
-      if (appliedKinds.isNotEmpty) onApplied?.call(appliedKinds);
-      _completed += batch.length;
-      _confirmedMessages += batch
-          .where((row) => row['kind'] == 'messages')
-          .length;
+          await _remember(
+            document,
+            rememberedLocal,
+            conflict: result['conflict_id'] as String?,
+          );
+          await _acknowledge(document);
+          await local.execute(
+            'DELETE FROM cloud_dirty WHERE kind=? AND entity_id=? AND revision=?',
+            [row['kind'], row['entity_id'], row['revision']],
+          );
+          await local.execute('DELETE FROM cloud_outbox WHERE op_id=?', [
+            row['op_id'],
+          ]);
+        }
+      }),
+    );
+    if (appliedKinds.isNotEmpty) onApplied?.call(appliedKinds);
+    for (final row in batch) {
+      if (results[row['op_id']]['status'] == 'rejected') continue;
+      _completed++;
+      if (row['kind'] == 'messages') _confirmedMessages++;
     }
   }
 
@@ -1127,7 +1294,7 @@ class CloudSyncEngine {
                 record.asset.originalRequired ||
                 !record.asset.isImage) &&
             record.asset.originalSha256 != null &&
-            metadata['original_blob'] == null) {
+            previous?['original_blob'] == null) {
           final digest = record.asset.originalSha256!;
           if (!_uploaded.contains(digest)) {
             files[digest] = await media.original(id, allowDownload: false);
@@ -1185,6 +1352,12 @@ class CloudSyncEngine {
         throw const CloudSyncFailure('服务器未确认完整附件资料，稍后重试');
       }
       for (final result in results) {
+        if (result['status'] == 'rejected') {
+          throw CloudMutationRejected(
+            result['code'] as String? ?? 'invalid_mutation',
+            result['message'] as String? ?? '云端无法接收附件资料',
+          );
+        }
         if (result['status'] != 'applied') {
           throw const CloudSyncFailure('附件资料发生同时修改，已保留原文件');
         }
@@ -1309,7 +1482,25 @@ class CloudSyncEngine {
         );
         continue;
       }
-      final wire = document == null ? null : await codec.encode(document);
+      final CloudWireDocument? wire;
+      try {
+        wire = document == null ? null : await codec.encode(document);
+      } on CloudBodyTooLarge catch (error) {
+        await local.db.transaction(
+          () => _quarantine(
+            {
+              'kind': kind,
+              'entity_id': id,
+              'revision': snapshot.revision,
+              'op_id': const Uuid().v4(),
+              'local_json': document?.localJson,
+            },
+            'document_too_large',
+            error.message,
+          ),
+        );
+        continue;
+      }
       final operation = {
         'op_id': const Uuid().v4(),
         'kind': kind,
@@ -1426,7 +1617,7 @@ class CloudSyncEngine {
                     )).single['n']
                     as int;
             if (dirty == 0 && conflicts == 0) {
-              _report(
+              await _reportSettled(
                 CloudProgress(
                   pending == 0 ? '同步完成' : '记录已同步，部分附件稍后重试',
                   enabled: true,
@@ -1448,7 +1639,14 @@ class CloudSyncEngine {
       while (!_closed && (await local.state())['enabled'] == 1) {
         final pending = await local.db.transaction(() async {
           final rows = await local.rows(
-            'SELECT * FROM cloud_media_queue WHERE retry_after<=? ORDER BY priority,id LIMIT 32',
+            // The inbox owns these downloads and validates the original
+            // before applying. Do not race it or retry it twice per round.
+            r"""SELECT * FROM cloud_media_queue WHERE retry_after<=?
+              AND 'aicove-media://' || id NOT IN (
+                SELECT json_extract(document_json,'$.payload.json_value_media')
+                FROM cloud_inbox WHERE kind IN ('settings','plugin_presets')
+                AND json_type(document_json,'$.payload.json_value_media')='text')
+              ORDER BY priority,id LIMIT 32""",
             [now().millisecondsSinceEpoch],
           );
           for (final item in rows) {

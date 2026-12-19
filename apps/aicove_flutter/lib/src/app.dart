@@ -88,6 +88,7 @@ class _MyAppState extends ConsumerState<MyApp> with WidgetsBindingObserver {
       if (!mounted) return;
       ref.read(cloudSyncProvider);
       ref.read(lanSyncPortProvider);
+      unawaited(ref.read(chatActionsProvider).recoverAllStaleLocalSends());
       unawaited(_retireLegacyMemory());
       unawaited(_applyFactoryNahidaVoice());
       unawaited(ref.read(promptPackMigratorProvider).ensure());

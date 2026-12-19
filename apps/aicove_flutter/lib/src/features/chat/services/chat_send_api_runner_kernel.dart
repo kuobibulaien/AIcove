@@ -321,7 +321,8 @@ class _KernelRun
     required this.onStreamingFallback,
     required this.traceContext,
     required _AgentClientFactory agentClientFactory,
-  }) : _trace = trace {
+  }) : _trace = trace,
+       _agentClientFactory = agentClientFactory {
     final preset = presetRuntime;
     if (preset != null) availableTools = [...?availableTools];
     final nonDirect = {
@@ -387,7 +388,7 @@ class _KernelRun
         effectiveImageRoute == EffectiveImageGenerationRoute.stable;
     fastImageRouteEnabled =
         effectiveImageRoute == EffectiveImageGenerationRoute.fast;
-    final modelTimeout = Duration(seconds: flowSettings.modelTimeoutSeconds);
+    modelTimeout = Duration(seconds: flowSettings.modelTimeoutSeconds);
     toolTimeout = Duration(seconds: flowSettings.toolTimeoutSeconds);
     supportsVision = config.settings.hasChatModelCapability(
       config.modelFullId,
@@ -444,6 +445,7 @@ class _KernelRun
   }
 
   final TraceLogger? _trace;
+  final _AgentClientFactory _agentClientFactory;
   final void Function(String toolName)? onToolExecuting;
   final void Function(String delta)? onStreamTextDelta;
   final void Function()? onStreamTextReset;
@@ -465,6 +467,7 @@ class _KernelRun
   ];
   late final CallFlowSettings flowSettings;
   late final bool fastImageRouteEnabled;
+  late final Duration modelTimeout;
   late final Duration toolTimeout;
   late final bool supportsVision;
   late final bool drawImageStableReviewEnabled;
@@ -515,6 +518,15 @@ class _KernelRun
   List<ToolCall> Function()? _transportSnapshot;
   var _transportDirty = false;
   var _transportPreviewFingerprint = '';
+  var _hasVisibleOutput = false;
+
+  void _emitVisibleTextDelta(String delta) {
+    if (delta.isEmpty) return;
+    if (onStreamTextDelta != null && delta.trim().isNotEmpty) {
+      _hasVisibleOutput = true;
+    }
+    onStreamTextDelta?.call(delta);
+  }
 
   void _resetRoundOutputState() {
     _pendingOutput = Future.value();
@@ -527,6 +539,7 @@ class _KernelRun
     _transportSnapshot = null;
     _transportDirty = false;
     _transportPreviewFingerprint = '';
+    _hasVisibleOutput = false;
   }
 
   void _publishScriptOutput(String text) {
@@ -539,7 +552,7 @@ class _KernelRun
       text.substring(_streamOutput.length),
     );
     _streamOutput = text;
-    if (delta.isNotEmpty) onStreamTextDelta?.call(delta);
+    _emitVisibleTextDelta(delta);
   }
 
   // Coalesce transport snapshots before crossing the QuickJS boundary.
@@ -716,18 +729,55 @@ class _KernelRun
     kernel.PreparedRound prepared,
     kernel.TurnContext ctx,
   ) async {
+    final extraBudget = modelTimeout > const Duration(seconds: 120)
+        ? const Duration(seconds: 60)
+        : Duration(milliseconds: modelTimeout.inMilliseconds ~/ 2);
+    final noOutputBudget = modelTimeout + extraBudget;
+    final roundClock = Stopwatch()..start();
+    var timeoutRemediationUsed = false;
     try {
       final rich = await retryModelRound(
         cancellation: ctx.cancellation,
-        send: () => _attempt(prepared.request, ctx.round),
+        retryBudget: noOutputBudget,
+        canRetry: (error) {
+          if (_hasVisibleOutput) return false;
+          if (error is ModelTimeoutException &&
+              error.kind == ModelTimeoutKind.reasoningLimit) {
+            return false;
+          }
+          if (error is TimeoutException && timeoutRemediationUsed) {
+            return false;
+          }
+          return true;
+        },
+        send: () => _attempt(
+          prepared.request,
+          ctx.round,
+          roundClock: roundClock,
+          noOutputBudget: noOutputBudget,
+          hasTimeoutFallbackUsed: () => timeoutRemediationUsed,
+          markTimeoutFallbackUsed: () => timeoutRemediationUsed = true,
+        ),
         onRetryWithLimit: (attempt, maxRetries, delay) {
           onStreamTextReset?.call();
           _resetRoundOutputState();
           config.onModelRetry?.call(attempt, maxRetries, delay);
+          final remainingMs = (noOutputBudget - roundClock.elapsed)
+              .inMilliseconds
+              .clamp(0, noOutputBudget.inMilliseconds);
           AppLogger.warning(
             _logTag,
             'Retrying current model round',
+            traceId: traceContext?.traceId,
             metadata: {
+              'category': 'modelTransport',
+              'event': 'retryScheduled',
+              'phase': 'backoff',
+              'retryAction': 'samePath',
+              'remainingBudgetMs': remainingMs,
+              'traceId': traceContext?.traceId,
+              'turnId': effectiveTurnId,
+              'roundIndex': ctx.round,
               'round': ctx.round,
               'attempt': attempt,
               'maxRetries': maxRetries,
@@ -759,8 +809,12 @@ class _KernelRun
   /// send (streaming with fallback) → drain preset output.
   Future<SendMessageRichResult> _attempt(
     List<Map<String, dynamic>> requestMessages,
-    int round,
-  ) async {
+    int round, {
+    required Stopwatch roundClock,
+    required Duration noOutputBudget,
+    required bool Function() hasTimeoutFallbackUsed,
+    required void Function() markTimeoutFallbackUsed,
+  }) async {
     final preset = presetRuntime;
     if (preset != null &&
         config.requestInputTokenLimit != null &&
@@ -773,25 +827,32 @@ class _KernelRun
     );
     await preset?.reset(shouldAttemptStreaming);
 
-    Future<SendMessageRichResult> sendRichNonStream() => agent.sendMessageRich(
-      agentId: 'default',
-      sessionId: sessionId,
-      modelFullId: config.modelFullId,
-      messages: requestMessages,
-      userText: round == 1 ? (userText ?? '') : '',
-      temperature: config.effectiveTemperature,
-      topP: config.modelTopP,
-      token: config.settings.backendApiKey,
-      providerApiBase: config.providerApiBase,
-      providerApiKey: config.providerApiKey,
-      customConfig: config.customConfig,
-      tools: requestTools.isEmpty ? null : requestTools,
-      requestOptions: requestOptions,
-      trace: roundTrace,
-      turnId: effectiveTurnId,
-      roundIndex: round,
-      traceId: traceContext?.traceId,
-    );
+    Future<SendMessageRichResult> sendRichNonStream({
+      Duration? timeoutOverride,
+    }) {
+      final client = timeoutOverride == null
+          ? agent
+          : _agentClientFactory(timeoutOverride);
+      return client.sendMessageRich(
+        agentId: 'default',
+        sessionId: sessionId,
+        modelFullId: config.modelFullId,
+        messages: requestMessages,
+        userText: round == 1 ? (userText ?? '') : '',
+        temperature: config.effectiveTemperature,
+        topP: config.modelTopP,
+        token: config.settings.backendApiKey,
+        providerApiBase: config.providerApiBase,
+        providerApiKey: config.providerApiKey,
+        customConfig: config.customConfig,
+        tools: requestTools.isEmpty ? null : requestTools,
+        requestOptions: requestOptions,
+        trace: roundTrace,
+        turnId: effectiveTurnId,
+        roundIndex: round,
+        traceId: traceContext?.traceId,
+      );
+    }
 
     SendMessageRichResult rich;
     if (shouldAttemptStreaming) {
@@ -839,8 +900,7 @@ class _KernelRun
             }
             if (onStreamTextDelta == null || delta.isEmpty) return;
             final visibleDelta = streamTextFilter.consume(delta);
-            if (visibleDelta.isEmpty) return;
-            onStreamTextDelta!(visibleDelta);
+            _emitVisibleTextDelta(visibleDelta);
           },
           onToolCallsDetected: onStreamToolCallObserved,
           onToolCallProgress: hasTransport
@@ -856,7 +916,7 @@ class _KernelRun
         );
         if (preset == null) {
           final tail = streamTextFilter.flush();
-          if (tail.isNotEmpty) onStreamTextDelta?.call(tail);
+          _emitVisibleTextDelta(tail);
         }
         unawaited(
           StreamMonitorService.recordSuccess(
@@ -869,40 +929,100 @@ class _KernelRun
         _flushTransportPreview();
         await _pendingOutput;
         if (_outputError != null) throw _outputError!;
+        if (_hasVisibleOutput && isTransientModelError(e)) rethrow;
         if (e is kernel.KernelCancelledException ||
-            isTransientModelError(e) ||
-            isContextOverflow(e))
+            isContextOverflow(e) ||
+            isPermanentClientHttpError(e)) {
           rethrow;
-        shouldAttemptStreaming = false;
-        onStreamingFallback?.call();
-        final failureReason = StreamMonitorService.classifyError(e);
-        unawaited(
-          StreamMonitorService.recordFallback(
-            modelFullId: config.modelFullId,
-            error: e,
-            reason: failureReason,
-            round: round,
-          ),
-        );
-        AppLogger.warning(
-          _logTag,
-          '流式调用失败，回退整段响应',
-          metadata: {
-            'round': round,
-            'model': config.modelFullId,
-            'reason': failureReason.value,
-            'error': e.toString(),
-          },
-        );
-        await preset?.reset(false);
-        if (preset != null) {
-          onStreamTextReset?.call();
-          _streamOutput = '';
-          _streamRaw = '';
-          _scriptStreamFilter = _VisibleAssistantStreamFilter();
         }
-        _transportSnapshot = null;
-        rich = await sendRichNonStream();
+        if (e is ModelTimeoutException &&
+            e.kind == ModelTimeoutKind.reasoningLimit) {
+          rethrow;
+        }
+        final isStreamProgressTimeout = e is ModelTimeoutException &&
+            (e.kind == ModelTimeoutKind.firstProgress ||
+                e.kind == ModelTimeoutKind.progressIdle);
+        if (isStreamProgressTimeout) {
+          final remaining = noOutputBudget - roundClock.elapsed;
+          if (hasTimeoutFallbackUsed() || remaining <= Duration.zero) {
+            rethrow;
+          }
+          markTimeoutFallbackUsed();
+          shouldAttemptStreaming = false;
+          onStreamingFallback?.call();
+          final fallbackTimeout =
+              remaining < modelTimeout ? remaining : modelTimeout;
+          final failureReason = StreamMonitorService.classifyError(e);
+          unawaited(
+            StreamMonitorService.recordFallback(
+              modelFullId: config.modelFullId,
+              error: e,
+              reason: failureReason,
+              round: round,
+            ),
+          );
+          AppLogger.warning(
+            _logTag,
+            '流式无有效输出超时，降级整段响应一次',
+            traceId: traceContext?.traceId,
+            metadata: {
+              'category': 'modelTransport',
+              'event': 'retryScheduled',
+              'phase': 'fallback',
+              'retryAction': 'nonStream',
+              'timeoutKind': e.kind.name,
+              'remainingBudgetMs': fallbackTimeout.inMilliseconds,
+              'traceId': traceContext?.traceId,
+              'turnId': effectiveTurnId,
+              'roundIndex': round,
+              'round': round,
+              'model': config.modelFullId,
+              'reason': failureReason.value,
+              'error': e.toString(),
+            },
+          );
+          await preset?.reset(false);
+          if (preset != null) {
+            onStreamTextReset?.call();
+            _streamOutput = '';
+            _streamRaw = '';
+            _scriptStreamFilter = _VisibleAssistantStreamFilter();
+          }
+          _transportSnapshot = null;
+          rich = await sendRichNonStream(timeoutOverride: fallbackTimeout);
+        } else {
+          if (isTransientModelError(e)) rethrow;
+          shouldAttemptStreaming = false;
+          onStreamingFallback?.call();
+          final failureReason = StreamMonitorService.classifyError(e);
+          unawaited(
+            StreamMonitorService.recordFallback(
+              modelFullId: config.modelFullId,
+              error: e,
+              reason: failureReason,
+              round: round,
+            ),
+          );
+          AppLogger.warning(
+            _logTag,
+            '流式调用失败，回退整段响应',
+            metadata: {
+              'round': round,
+              'model': config.modelFullId,
+              'reason': failureReason.value,
+              'error': e.toString(),
+            },
+          );
+          await preset?.reset(false);
+          if (preset != null) {
+            onStreamTextReset?.call();
+            _streamOutput = '';
+            _streamRaw = '';
+            _scriptStreamFilter = _VisibleAssistantStreamFilter();
+          }
+          _transportSnapshot = null;
+          rich = await sendRichNonStream();
+        }
       } finally {
         _flushTransportPreview();
         await _pendingOutput;
@@ -915,7 +1035,7 @@ class _KernelRun
     if (_outputError != null) throw _outputError!;
     if (shouldAttemptStreaming && preset != null) {
       final tail = _scriptStreamFilter.flush();
-      if (tail.isNotEmpty) onStreamTextDelta?.call(tail);
+      _emitVisibleTextDelta(tail);
     }
     return rich;
   }

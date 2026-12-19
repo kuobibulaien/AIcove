@@ -35,15 +35,24 @@ def project_payload(kind, payload):
             value = json.loads(value)
         except ValueError:
             return payload
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) and 'json_value_media' not in payload:
         return payload
     result = dict(payload)
-    value = {k: v for k, v in value.items() if k not in LOCAL_GENERAL_SETTINGS}
-    result['json_value'] = canonical(value) if encoded else value
+    if isinstance(value, dict):
+        value = {k: v for k, v in value.items() if k not in LOCAL_GENERAL_SETTINGS}
+        result['json_value'] = canonical(value) if encoded else value
     if 'setting_times' in result:
         result['setting_times'] = {k: v for k, v in result['setting_times'].items()
                                    if k not in LOCAL_GENERAL_SETTINGS}
     return result
+
+
+def project_media_ids(kind, payload, media_ids):
+    if (kind == 'settings' and payload.get('key') == 'aicove.ui_models.v1'
+            and 'json_value_media' not in payload):
+        return sorted(set(media_ids) & media_references(payload))
+    # An externalized original can contain further media references.
+    return media_ids
 
 
 def public_document(document):
@@ -52,7 +61,7 @@ def public_document(document):
     result = dict(document)
     result['payload'] = project_payload(result['kind'], result['payload'])
     if (result['kind'] == 'settings' and result['payload'].get('key') == 'aicove.ui_models.v1'):
-        result['media_ids'] = sorted(set(result.get('media_ids', [])) & media_references(result['payload']))
+        result['media_ids'] = project_media_ids(result['kind'], result['payload'], result.get('media_ids', []))
     if result['kind'] == '_conflicts':
         payload = dict(result['payload'])
         payload['incoming'] = public_document(payload['incoming'])

@@ -1,36 +1,52 @@
 /// 酒馆兼容插件各页面共用的小部件与交互。
 library;
 
-import 'dart:convert';
+import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../features/agent_context/domain/silly_tavern_preset.dart';
+import '../../../../features/agent_context/domain/silly_tavern_preset_parser.dart';
 import '../../../../features/agent_context/providers/preset_recipe_provider.dart';
 import '../../../shared/widgets/index.dart';
 import '../../../theme/tokens.dart';
 
-const int _maxImportBytes = 2 * 1024 * 1024;
-
-/// 选择一个 JSON 文件；取消返回 null，超过 2 MB 直接拒绝。
+/// 选择一个 JSON 文件；取消返回 null，按流式读取并受 128 MB 安全上限保护。
 Future<({String name, String source})?> pickTavernJson() async {
   final result = await FilePicker.platform.pickFiles(
     type: FileType.custom,
     allowedExtensions: const ['json'],
-    withData: true,
+    withData: false,
   );
   if (result == null || result.files.isEmpty) return null;
   final file = result.files.single;
-  if (file.size > _maxImportBytes) {
-    throw const FormatException('文件超过 2 MB，已拒绝导入');
+  const maxBytes = SillyTavernPresetParser.maxSourceBytes;
+  const tooLargeMessage = '文件超过 128 MB，已拒绝导入';
+  if (file.size > maxBytes) {
+    throw const FormatException(tooLargeMessage);
   }
-  final bytes = file.bytes ?? await file.xFile.readAsBytes();
-  if (bytes.length > _maxImportBytes) {
-    throw const FormatException('文件超过 2 MB，已拒绝导入');
+  final Stream<List<int>> stream;
+  final path = file.path;
+  if (path != null && path.isNotEmpty) {
+    stream = File(path).openRead();
+  } else if (file.readStream != null) {
+    stream = file.readStream!;
+  } else if (file.bytes != null) {
+    if (file.bytes!.length > maxBytes) {
+      throw const FormatException(tooLargeMessage);
+    }
+    stream = Stream<List<int>>.value(file.bytes!);
+  } else {
+    stream = file.xFile.openRead();
   }
-  return (name: file.name, source: utf8.decode(bytes));
+  final source = await SillyTavernPresetParser.decodeBoundedByteStream(
+    stream,
+    maxBytes: maxBytes,
+    tooLargeMessage: tooLargeMessage,
+  );
+  return (name: file.name, source: source);
 }
 
 /// 选择预设 JSON、预览确认后导入；取消返回 null，失败直接抛出，
@@ -42,10 +58,11 @@ Future<SillyTavernPreset?> importTavernPresetWithPreview(
   final file = await pickTavernJson();
   if (file == null || !context.mounted) return null;
   final controller = ref.read(presetRecipeImportControllerProvider.notifier);
-  final preview = controller.previewSource(
+  final preview = await controller.previewSourceAsync(
     file.source,
     sourceFileName: file.name,
   );
+  if (!context.mounted) return null;
   final colors = context.moeColors;
   final confirmed = await showMeoTalkDialog(
     context: context,
@@ -79,7 +96,7 @@ Future<SillyTavernPreset?> importTavernPresetWithPreview(
     ),
   );
   if (confirmed != true || !context.mounted) return null;
-  return controller.importSource(file.source, sourceFileName: file.name);
+  return controller.importParsedPreset(preview);
 }
 
 /// 执行一次用户操作，失败时用提示条说明原因。

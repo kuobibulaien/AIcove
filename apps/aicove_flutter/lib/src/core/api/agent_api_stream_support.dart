@@ -117,12 +117,41 @@ class _AgentApiStreamSupport {
     });
 
     final sw = Stopwatch()..start();
-    Future<http.StreamedResponse> send() => modelTransportRequest(() {
-      final request = RequestControl.request('POST', requestUri)
-        ..headers.addAll(headers)
-        ..bodyBytes = preparedRequest.requestBodyBytes;
-      return _client.send(request).timeout(timeout);
-    });
+    final outerCancellation = RequestControl.cancellation;
+    outerCancellation?.throwIfCancelled();
+    var attemptCancellation = KernelCancellation();
+    void bindOuterCancellation(KernelCancellation target) {
+      if (outerCancellation == null) return;
+      if (outerCancellation.isCancelled) {
+        target.cancel();
+      } else {
+        unawaited(outerCancellation.whenCancelled.then((_) => target.cancel()));
+      }
+    }
+    bindOuterCancellation(attemptCancellation);
+    ModelTimeoutException? streamTimeoutError;
+    _ModelTransportLog newTransport() => _ModelTransportLog(
+      traceId: traceId ?? logger.traceId,
+      turnId: turnId,
+      round: round,
+      streaming: true,
+      timeout: timeout,
+      cancellation: outerCancellation,
+      onProgressTimeout: (error) {
+        streamTimeoutError ??= error;
+        attemptCancellation.cancel();
+      },
+    );
+    var transport = newTransport();
+    Future<http.StreamedResponse> send() => RequestControl.run(
+      attemptCancellation,
+      () {
+        final request = RequestControl.request('POST', requestUri)
+          ..headers.addAll(headers)
+          ..bodyBytes = preparedRequest.requestBodyBytes;
+        return transport.send(_client, request);
+      },
+    );
     final requestSentAt = await _owner._recordModelRequestSent(
       traceId: traceId,
       sessionId: sessionId,
@@ -186,8 +215,10 @@ class _AgentApiStreamSupport {
       if (preparedRequest.autoInjectedStreamUsage &&
           (response.statusCode == 400 || response.statusCode == 422)) {
         rejectedBody = utf8.decode(await modelTransportRequest(
-          () => response.stream.toBytes().timeout(timeout),
+          () => http.ByteStream(transport.watch(response.stream, buffered: true))
+              .toBytes().timeout(timeout),
         ));
+        transport.complete();
         final lower = rejectedBody.toLowerCase();
         if (lower.contains('stream_options') ||
             lower.contains('include_usage')) {
@@ -197,16 +228,30 @@ class _AgentApiStreamSupport {
           preparedRequest = prepare(includeStreamUsage: false);
           logRequestBodyJson = preparedRequest.logRequestBodyJson;
           requestDiagnostics = preparedRequest.requestDiagnostics;
+          streamTimeoutError = null;
+          attemptCancellation = KernelCancellation();
+          bindOuterCancellation(attemptCancellation);
+          transport = newTransport();
           response = await send();
           rejectedBody = null;
         }
       }
       responseStatus = response.statusCode;
-      final responseBytes = http.ByteStream(modelTransportStream(response.stream.timeout(timeout)));
-      if (response.statusCode < 200 || response.statusCode >= 300) {
+      final responseContentType =
+          response.headers['content-type']?.toLowerCase() ?? '';
+      final usesGeminiJsonBody = isGeminiStream &&
+          responseContentType.contains('application/json') &&
+          !responseContentType.contains('text/event-stream');
+      final httpError = response.statusCode < 200 || response.statusCode >= 300;
+      final responseBytes = http.ByteStream(transport.watch(
+        response.stream,
+        buffered: httpError || usesGeminiJsonBody,
+      ));
+      if (httpError) {
         final errBody = rejectedBody ?? utf8.decode(
           await modelTransportRequest(() => responseBytes.toBytes().timeout(timeout)),
         );
+        transport.complete();
         sw.stop();
         final payloadRef = await _owner._buildApiPayloadRef(
           sessionId: sessionId,
@@ -276,11 +321,6 @@ class _AgentApiStreamSupport {
           retryAfter: ModelHttpException.parseRetryAfter(response.headers['retry-after'])));
       }
 
-      final responseContentType =
-          response.headers['content-type']?.toLowerCase() ?? '';
-      final usesGeminiJsonBody = isGeminiStream &&
-          responseContentType.contains('application/json') &&
-          !responseContentType.contains('text/event-stream');
       final geminiThoughtAggregator = _GeminiStreamingThoughtPartAggregator();
       final textDeltaNormalizer = _StreamingTextDeltaNormalizer();
       var done = false;
@@ -296,15 +336,24 @@ class _AgentApiStreamSupport {
         final normalized = textDeltaNormalizer.normalize(delta);
         if (normalized.isEmpty) return;
         text.write(normalized);
+        transport.text(
+          normalized.length,
+          meaningful: normalized.trim().isNotEmpty,
+        );
         onTextDelta?.call(normalized);
       }
 
       void emitReasoningDelta(String delta) {
         if (delta.isEmpty) return;
         reasoning.write(delta);
+        transport.reasoning(
+          delta.length,
+          meaningful: delta.trim().isNotEmpty,
+        );
       }
 
       void markToolCallsObserved() {
+        transport.tool();
         if (toolCallsObserved) return;
         toolCallsObserved = true;
         onToolCallsDetected?.call();
@@ -313,7 +362,8 @@ class _AgentApiStreamSupport {
       void consumeToolCalls(dynamic rawCalls) {
         if (rawCalls is List) {
           if (rawCalls.isEmpty) return;
-          toolAggregator.consumeToolCalls(rawCalls);
+          final meaningful = toolAggregator.consumeToolCalls(rawCalls);
+          if (!meaningful) return;
           onToolCallProgress?.call(toolAggregator.build);
           markToolCallsObserved();
         }
@@ -321,7 +371,8 @@ class _AgentApiStreamSupport {
 
       void consumeLegacyFunctionCall(dynamic rawCall) {
         if (rawCall is Map) {
-          toolAggregator.consumeLegacyFunctionCall(rawCall);
+          final meaningful = toolAggregator.consumeLegacyFunctionCall(rawCall);
+          if (!meaningful) return;
           onToolCallProgress?.call(toolAggregator.build);
           markToolCallsObserved();
         }
@@ -367,6 +418,7 @@ class _AgentApiStreamSupport {
       }
 
       void handleDecodedEventMap(Map<String, dynamic> evt) {
+        if (evt['type'] == 'ping') transport.heartbeat();
         if (isClaudeStream) {
           final start = evt['message'];
           final rawUsage =
@@ -395,8 +447,7 @@ class _AgentApiStreamSupport {
 
         if (isClaudeStream) {
           final eventType = evt['type']?.toString() ?? '';
-          anthropicToolAggregator.consumeEvent(evt);
-          if (anthropicToolAggregator.hasToolUse) {
+          if (anthropicToolAggregator.consumeEvent(evt)) {
             markToolCallsObserved();
           }
 
@@ -432,6 +483,7 @@ class _AgentApiStreamSupport {
             throw modelRequestFailure(Exception('SSE error: $message'));
           } else if (eventType == 'message_stop') {
             done = true;
+            transport.doneMarker();
           }
           return;
         }
@@ -554,6 +606,7 @@ class _AgentApiStreamSupport {
           if (rootReasoningDelta.isNotEmpty) {
             emitReasoningDelta(rootReasoningDelta);
           }
+          return;
         }
 
         if (eventType == 'response.output_text.delta') {
@@ -587,6 +640,7 @@ class _AgentApiStreamSupport {
             preserveOnOverflow: true,
           );
           done = true;
+          transport.doneMarker();
           return;
         }
 
@@ -639,29 +693,50 @@ class _AgentApiStreamSupport {
         );
         handleEventPayload(rawBody);
       } else {
-        await for (final line in responseBytes
+        final lines = responseBytes
             .transform(utf8.decoder)
-            .transform(const LineSplitter())) {
-          if (done) break;
-          if (line.isEmpty) {
-            flushEvent();
-            continue;
+            .transform(const LineSplitter());
+        final iterator = StreamIterator<String>(lines);
+        final cancelSub = attemptCancellation.whenCancelled.then(
+          (_) => iterator.cancel(),
+        );
+        try {
+          while (await iterator.moveNext()) {
+            final line = iterator.current;
+            if (done) break;
+            if (line.isEmpty) {
+              flushEvent();
+              if (done) break;
+              continue;
+            }
+            if (line.startsWith(':')) {
+              transport.heartbeat();
+              continue;
+            }
+            if (line.startsWith('event:')) continue;
+            if (line.startsWith('data:')) {
+              dataLines.add(line.substring(5).trimLeft());
+              continue;
+            }
+            final trimmedLine = line.trimLeft();
+            if (trimmedLine.startsWith('{') || trimmedLine.startsWith('[')) {
+              dataLines.add(trimmedLine);
+              continue;
+            }
           }
-          if (line.startsWith(':')) continue;
-          if (line.startsWith('event:')) continue;
-          if (line.startsWith('data:')) {
-            dataLines.add(line.substring(5).trimLeft());
-            continue;
+          if (streamTimeoutError != null &&
+              outerCancellation?.isCancelled != true) {
+            throw streamTimeoutError!;
           }
-          final trimmedLine = line.trimLeft();
-          if (trimmedLine.startsWith('{') || trimmedLine.startsWith('[')) {
-            dataLines.add(trimmedLine);
-            continue;
-          }
+          outerCancellation?.throwIfCancelled();
+          flushEvent();
+        } finally {
+          unawaited(cancelSub);
+          await iterator.cancel();
         }
-        flushEvent();
       }
 
+      transport.complete();
       sw.stop();
       final builtToolCalls = buildToolCalls();
       await recordUsage();
@@ -784,6 +859,11 @@ class _AgentApiStreamSupport {
         reasoning: finalReasoning,
       );
     } catch (e) {
+      final effectiveError =
+          streamTimeoutError != null && outerCancellation?.isCancelled != true
+              ? streamTimeoutError!
+              : e;
+      transport.fail(effectiveError);
       sw.stop();
       if (usage != null || text.isNotEmpty || reasoning.isNotEmpty ||
           buildToolCalls().isNotEmpty) {
@@ -803,7 +883,7 @@ class _AgentApiStreamSupport {
           payload: {
             'rawContext': logContextJson,
             'rawRequestBody': logRequestBodyJson,
-            'error': e.toString(),
+            'error': effectiveError.toString(),
           },
         );
         final traceEvent = await TraceStore.instance.record(
@@ -815,7 +895,7 @@ class _AgentApiStreamSupport {
           status: TraceEventStatus.failed,
           source: 'AgentApiClient',
           payloadRef: catchPayloadRef,
-          meta: {'error': e.toString(), ..._usageMetadata(usage)},
+          meta: {'error': effectiveError.toString(), ..._usageMetadata(usage)},
         );
         catchTraceEventSeq = traceEvent.eventSeq;
         traceResponseRecorded = true;
@@ -832,7 +912,7 @@ class _AgentApiStreamSupport {
           payload: {
             'rawContext': logContextJson,
             'rawRequestBody': logRequestBodyJson,
-            'error': e.toString(),
+            'error': effectiveError.toString(),
           },
         );
         ApiLogger.add(ApiLogEntry(
@@ -848,11 +928,11 @@ class _AgentApiStreamSupport {
           usageEstimated: usage?.isEstimated,
           durationMs: sw.elapsedMilliseconds,
           requestBody: preparedRequest.requestBodySnippet,
-          responseBody: ApiLogger.safeSnippet(e.toString()),
+          responseBody: ApiLogger.safeSnippet(effectiveError.toString()),
           ok: false,
           rawContext: logContextJson,
           rawRequestBody: logRequestBodyJson,
-          rawResponseBody: jsonEncode({'error': e.toString()}),
+          rawResponseBody: jsonEncode({'error': effectiveError.toString()}),
           sessionId: sessionId,
           turnId: turnId,
           roundIndex: roundIndex,
@@ -866,12 +946,15 @@ class _AgentApiStreamSupport {
         apiLogRecorded = true;
       }
       directTrace.error('直连流式请求失败', metadata: {
-        'error': e.toString(),
+        'error': effectiveError.toString(),
         ...requestDiagnostics,
       });
       directTrace.end(additionalMessage: '直连流式失败');
       if (trace == null) {
         logger.end(additionalMessage: '直连流式调用失败');
+      }
+      if (!identical(effectiveError, e)) {
+        throw effectiveError;
       }
       rethrow;
     }
@@ -1006,7 +1089,8 @@ class _StreamingToolCallAggregator {
   int _nextImplicitIndex = 0;
   _StreamingToolCallState? _legacyFunctionCall;
 
-  void consumeToolCalls(List<dynamic> rawCalls) {
+  bool consumeToolCalls(List<dynamic> rawCalls) {
+    var meaningful = false;
     for (var position = 0; position < rawCalls.length; position++) {
       final item = rawCalls[position];
       if (item is! Map) continue;
@@ -1014,7 +1098,9 @@ class _StreamingToolCallAggregator {
       final index = _resolveIndex(map, fallbackPosition: position);
       final state =
           _toolCallsByIndex.putIfAbsent(index, () => _StreamingToolCallState());
-      state.consume(map);
+      if (state.consume(map)) {
+        meaningful = true;
+      }
       final id = map['id']?.toString().trim() ?? '';
       if (id.isNotEmpty) {
         _toolCallIndexById[id] = index;
@@ -1023,12 +1109,13 @@ class _StreamingToolCallAggregator {
         _nextImplicitIndex = index + 1;
       }
     }
+    return meaningful;
   }
 
-  void consumeLegacyFunctionCall(Map<dynamic, dynamic> rawCall) {
+  bool consumeLegacyFunctionCall(Map<dynamic, dynamic> rawCall) {
     final map = Map<String, dynamic>.from(rawCall.cast<String, dynamic>());
     final state = _legacyFunctionCall ??= _StreamingToolCallState();
-    state.consumeLegacy(map);
+    return state.consumeLegacy(map);
   }
 
   List<ToolCall> build() {
@@ -1071,10 +1158,14 @@ class _StreamingToolCallState {
   String _name = '';
   final StringBuffer _arguments = StringBuffer();
 
-  void consume(Map<String, dynamic> rawCall) {
+  bool consume(Map<String, dynamic> rawCall) {
+    var meaningful = false;
     _thoughtSignature ??= ToolCall.readThoughtSignature(rawCall);
     final id = rawCall['id']?.toString().trim() ?? '';
-    if (id.isNotEmpty) _id = id;
+    if (id.isNotEmpty) {
+      _id = id;
+      meaningful = true;
+    }
 
     final function = rawCall['function'];
     if (function is Map) {
@@ -1084,35 +1175,48 @@ class _StreamingToolCallState {
         if (_name != namePart) {
           _name = _name.isEmpty ? namePart : '$_name$namePart';
         }
+        if (namePart.trim().isNotEmpty) meaningful = true;
       }
       final argsPart = map['arguments']?.toString() ?? '';
       if (argsPart.isNotEmpty) {
         _arguments.write(argsPart);
+        if (argsPart.trim().isNotEmpty) meaningful = true;
       }
-      return;
+      return meaningful;
     }
 
     final namePart =
         rawCall['name']?.toString() ?? rawCall['tool_name']?.toString() ?? '';
     if (namePart.isNotEmpty) {
-      _name = _name.isEmpty ? namePart : '$_name$namePart';
+      if (_name != namePart) {
+        _name = _name.isEmpty ? namePart : '$_name$namePart';
+      }
+      if (namePart.trim().isNotEmpty) meaningful = true;
     }
     final argsPart =
         rawCall['arguments']?.toString() ?? rawCall['args']?.toString() ?? '';
     if (argsPart.isNotEmpty) {
       _arguments.write(argsPart);
+      if (argsPart.trim().isNotEmpty) meaningful = true;
     }
+    return meaningful;
   }
 
-  void consumeLegacy(Map<String, dynamic> rawCall) {
+  bool consumeLegacy(Map<String, dynamic> rawCall) {
+    var meaningful = false;
     final namePart = rawCall['name']?.toString() ?? '';
     if (namePart.isNotEmpty) {
-      _name = _name.isEmpty ? namePart : '$_name$namePart';
+      if (_name != namePart) {
+        _name = _name.isEmpty ? namePart : '$_name$namePart';
+      }
+      if (namePart.trim().isNotEmpty) meaningful = true;
     }
     final argsPart = rawCall['arguments']?.toString() ?? '';
     if (argsPart.isNotEmpty) {
       _arguments.write(argsPart);
+      if (argsPart.trim().isNotEmpty) meaningful = true;
     }
+    return meaningful;
   }
 
   ToolCall buildToolCall({required int fallbackIndex}) {
@@ -1141,37 +1245,38 @@ class _StreamingToolCallState {
 class _AnthropicStreamingToolUseAggregator {
   final Map<int, _AnthropicStreamingToolUseState> _statesByIndex = {};
 
-  bool get hasToolUse => _statesByIndex.isNotEmpty;
-
-  void consumeEvent(Map<String, dynamic> event) {
+  // Only the current tool fragment counts as progress, not later pings.
+  bool consumeEvent(Map<String, dynamic> event) {
     final type = event['type']?.toString() ?? '';
     if (type == 'content_block_start') {
       final index = (event['index'] as num?)?.toInt();
       final rawBlock = event['content_block'];
-      if (index == null || rawBlock is! Map) return;
+      if (index == null || rawBlock is! Map) return false;
       final block = Map<String, dynamic>.from(rawBlock.cast<String, dynamic>());
-      if (block['type']?.toString() != 'tool_use') return;
+      if (block['type']?.toString() != 'tool_use') return false;
       final state = _statesByIndex.putIfAbsent(
         index,
         _AnthropicStreamingToolUseState.new,
       );
       state.consumeStart(block);
-      return;
+      return true;
     }
 
     if (type == 'content_block_delta') {
       final index = (event['index'] as num?)?.toInt();
       final rawDelta = event['delta'];
-      if (index == null || rawDelta is! Map) return;
+      if (index == null || rawDelta is! Map) return false;
       final delta = Map<String, dynamic>.from(rawDelta.cast<String, dynamic>());
-      if (delta['type']?.toString() != 'input_json_delta') return;
+      if (delta['type']?.toString() != 'input_json_delta') return false;
       final state = _statesByIndex.putIfAbsent(
         index,
         _AnthropicStreamingToolUseState.new,
       );
       final partial = delta['partial_json']?.toString() ?? '';
       state.appendPartialJson(partial);
+      return true;
     }
+    return false;
   }
 
   List<ToolCall> build() {

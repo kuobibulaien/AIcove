@@ -1,4 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'package:aicove_flutter/src/features/auto_reply/data/background_message_reprocessor.dart';
+// ignore: depend_on_referenced_packages
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 
 import 'package:aicove_flutter/src/core/database/database.dart' as db;
 import 'package:aicove_flutter/src/core/database/database_provider.dart';
@@ -33,6 +38,13 @@ class _Conversations extends ConversationsNotifier {
       updatedAt: DateTime(2026),
     ),
   ];
+}
+
+class _Paths extends PathProviderPlatform {
+  _Paths(this.root);
+  final String root;
+  @override
+  Future<String?> getApplicationSupportPath() async => root;
 }
 
 class _Settings extends AppSettingsNotifier {
@@ -77,9 +89,19 @@ class _Delivery implements ChatTtsHandler {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  final paths = PathProviderPlatform.instance;
+  late Directory root;
+  setUpAll(() async {
+    root = await Directory.systemTemp.createTemp('dispatch_anchor');
+    PathProviderPlatform.instance = _Paths(root.path);
+  });
+  tearDownAll(() async {
+    PathProviderPlatform.instance = paths;
+    await root.delete(recursive: true);
+  });
   for (final deletedWhilePreparing in [false, true]) {
     test('dispatch waits for full media without publishing pending blocks '
-        '(anchor deleted: $deletedWhilePreparing)', () async {
+        '(conversation deleted: $deletedWhilePreparing)', () async {
       SharedPreferences.setMockInitialValues({});
       final database = db.AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(database.close);
@@ -95,6 +117,7 @@ void main() {
               updatedAt: now.millisecondsSinceEpoch,
             ),
           );
+      var attempts = 0;
       final entered = Completer<Message>();
       final release = Completer<void>();
       final container = ProviderContainer(
@@ -105,9 +128,41 @@ void main() {
           chatSendServiceProvider.overrideWith(_Send.new),
           chatTtsHandlerProvider.overrideWithValue(
             _Delivery((raw) async {
-              entered.complete(raw);
+              attempts++;
+              if (!entered.isCompleted) entered.complete(raw);
               await release.future;
               return [
+                Message.text(
+                  id: 'text',
+                  role: 'assistant',
+                  content: 'reply',
+                  createdAt: raw.createdAt,
+                ),
+                Message.fromBlocks(
+                  id: 'voice',
+                  role: 'assistant',
+                  createdAt: raw.createdAt,
+                  blocks: [
+                    AudioBlock(
+                      messageId: 'voice',
+                      url: 'voice.wav',
+                      text: '早安',
+                    ),
+                  ],
+                ),
+                Message.fromBlocks(
+                  id: 'sticker',
+                  role: 'assistant',
+                  createdAt: raw.createdAt,
+                  blocks: [
+                    EmojiBlock(
+                      messageId: 'sticker',
+                      emojiId: 'happy',
+                      path: 'happy.png',
+                      matchedTag: '开心',
+                    ),
+                  ],
+                ),
                 Message.fromBlocks(
                   id: '${raw.id}_image',
                   role: 'assistant',
@@ -148,7 +203,8 @@ void main() {
               delayMinutes: 1,
               manual: false,
               conversationId: _convId,
-              cachedContent: 'reply<image>月亮</image>',
+              cachedContent:
+                  'reply<tts>早安</tts><sticker tag="开心"/><image>月亮</image>',
               preparedAt: now,
             ),
           )
@@ -156,38 +212,74 @@ void main() {
       final raw = await entered.future.timeout(const Duration(seconds: 5));
       expect(raw.id, startsWith('bg_test_'));
       expect(finished, isFalse);
-      final before = await database.select(database.messages).getSingle();
-      expect(before.id, raw.id);
+      final prefs = await SharedPreferences.getInstance();
+      final key = 'local.bg_pending_delivery.${raw.id}';
+      expect(await database.select(database.messages).get(), isEmpty);
       expect(
-        cache
-            .peekWindow(conversationId: _convId, limit: 10)!
-            .messages
-            .single
-            .displayText,
-        'reply',
+        await database.select(database.messageProjectionMappings).get(),
+        isEmpty,
       );
-      expect(await database.select(database.messageBlocks).get(), isEmpty);
+      expect(
+        (await database.select(database.conversations).getSingle()).unreadCount,
+        0,
+      );
+      expect(
+        cache.peekWindow(conversationId: _convId, limit: 10)!.messages,
+        isEmpty,
+      );
+      final draft = jsonDecode(prefs.getString(key)!);
+      expect(draft['rawText'], contains('<tts>早安</tts>'));
+      expect(draft['rawPayload']['proactive'], true);
+      await container
+          .read(backgroundMessageReprocessorProvider)
+          .reprocessRecentBackgroundMessages();
+      expect(attempts, 1);
       if (deletedWhilePreparing) {
-        await (database.update(
-          database.messages,
-        )..where((m) => m.id.equals(raw.id))).write(
-          db.MessagesCompanion(deletedAt: Value(now.millisecondsSinceEpoch)),
-        );
+        await database
+            .update(database.conversations)
+            .write(
+              db.ConversationsCompanion(
+                deletedAt: Value(now.millisecondsSinceEpoch),
+              ),
+            );
       }
       release.complete();
-      expect((await sending).success, isTrue);
-      final after = await database.select(database.messages).getSingle();
-      expect(after.id, before.id);
-      expect(after.createdAt, before.createdAt);
+      expect((await sending).success, !deletedWhilePreparing);
+      expect(prefs.containsKey(key), false);
       if (deletedWhilePreparing) {
-        expect(after.rawPayload, before.rawPayload);
-        expect(after.deletedAt, isNotNull);
+        expect(await database.select(database.messages).get(), isEmpty);
+        expect(
+          cache.peekWindow(conversationId: _convId, limit: 10)!.messages,
+          isEmpty,
+        );
       } else {
+        final after = await database.select(database.messages).getSingle();
+        expect(after.id, raw.id);
+        expect(after.createdAt, raw.createdAt.millisecondsSinceEpoch);
+        expect(
+          (await database.select(database.conversations).getSingle())
+              .unreadCount,
+          1,
+        );
+        expect(
+          await database.select(database.messageProjectionMappings).get(),
+          hasLength(4),
+        );
+        expect(
+          cache
+              .peekWindow(conversationId: _convId, limit: 10)!
+              .messages
+              .first
+              .displayText,
+          'reply',
+        );
         expect(after.rawPayload, contains('"bg_reprocessed":true'));
         final blocks = cache
             .peekWindow(conversationId: _convId, limit: 10)!
             .messages
             .expand((m) => m.blocks ?? <MessageBlock>[]);
+        expect(blocks.whereType<AudioBlock>().single.url, 'voice.wav');
+        expect(blocks.whereType<EmojiBlock>().single.path, 'happy.png');
         expect(
           blocks.whereType<ImageBlock>().single.url,
           'https://example.invalid/generated.png',

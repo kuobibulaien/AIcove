@@ -427,10 +427,9 @@ void main() {
       container.read(backgroundMessageReprocessorProvider);
       final response = bridge.handleResponse('active_reply:conv_target', null);
       await reprocessor.entered.future;
-      expect(opened, isEmpty);
-      reprocessor.release.complete();
-      await response;
+      await response.timeout(const Duration(seconds: 2));
       expect(opened, ['conv_target']);
+      reprocessor.release.complete();
 
       await ring('notification_call', const Duration(seconds: 30));
       await bridge.handleResponse('incoming_call:notification_call', 'decline');

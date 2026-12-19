@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:aicove_flutter/src/core/sync/cloud_setting_policy.dart';
 import 'package:aicove_flutter/src/features/sync/data/cloud_document.dart';
 import 'package:aicove_flutter/src/features/sync/domain/lan_contract.dart';
 
@@ -156,6 +157,34 @@ void main() {
         throwsA(isA<LanSyncFailure>()),
       );
     }
+  });
+  test('external settings remain whole and must declare their body media', () {
+    final body = cloudObjectId('{"model":"example"}');
+    LanRevision setting(String device, List<String> media) => LanRevision(
+      kind: 'settings',
+      id: cloudObjectId('preference:$cloudUiModelsKey'),
+      vector: {device: 1},
+      mediaIds: media,
+      payload: {
+        'key': cloudUiModelsKey,
+        'storage': 'preference',
+        'setting_times_version': 1,
+        'setting_times': {
+          'model': {'at_ms': 10, 'device_id': device},
+        },
+        'json_value_media': 'aicove-media://$body',
+        'json_value_bytes': 19,
+        'json_value_sha256': body,
+      },
+    );
+    final a = setting('a', [body]);
+    final b = setting('b', [body]);
+    expect(LanRevision.fromJson(a.toJson()).hash, a.hash);
+    expect(
+      reduceLanHeads([a, b]).map((r) => r.hash),
+      unorderedEquals([a.hash, b.hash]),
+    );
+    expect(() => setting('a', []).validate(), throwsA(isA<LanSyncFailure>()));
   });
   test(
     'schema-only message heads merge with maximum schema deterministically',

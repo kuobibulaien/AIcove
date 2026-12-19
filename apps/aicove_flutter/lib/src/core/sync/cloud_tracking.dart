@@ -41,6 +41,7 @@ Future<void> purgeRetiredCloudKinds(GeneratedDatabase db) async {
   for (final table in [
     'cloud_dirty',
     'cloud_outbox',
+    'cloud_quarantine',
     'cloud_inbox',
     'cloud_versions',
   ]) {
@@ -95,6 +96,20 @@ Future<void> installCloudTracking(GeneratedDatabase db) async {
     op_id TEXT PRIMARY KEY, kind TEXT NOT NULL, entity_id TEXT NOT NULL,
     revision INTEGER NOT NULL, mutation_json TEXT NOT NULL, local_json TEXT,
     UNIQUE(kind, entity_id))''');
+  await db.customStatement('''CREATE TABLE IF NOT EXISTS cloud_quarantine (
+    kind TEXT NOT NULL, entity_id TEXT NOT NULL, revision INTEGER NOT NULL,
+    op_id TEXT NOT NULL, code TEXT NOT NULL, message TEXT NOT NULL,
+    quarantined_at_ms INTEGER NOT NULL, local_json TEXT,
+    PRIMARY KEY(kind, entity_id))''');
+  // Rejected revisions no longer live in cloud_dirty. A new edit (including
+  // a business-table trigger or LAN relay) starts a fresh revision sequence.
+  await db.customStatement('''CREATE TRIGGER IF NOT EXISTS cloud_rearm_rejected
+    AFTER INSERT ON cloud_dirty
+    WHEN EXISTS (SELECT 1 FROM cloud_quarantine
+      WHERE kind=NEW.kind AND entity_id=NEW.entity_id)
+    BEGIN
+      DELETE FROM cloud_quarantine WHERE kind=NEW.kind AND entity_id=NEW.entity_id;
+    END''');
   await db.customStatement('''CREATE TABLE IF NOT EXISTS cloud_inbox (
     seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, entity_id TEXT NOT NULL,
     document_json TEXT NOT NULL)''');

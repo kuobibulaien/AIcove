@@ -36,7 +36,6 @@ import '../../plugins/image/image_config.dart';
 import '../../plugins/image/drawing_preset_provider.dart';
 import '../../plugins/domain/handlers/ai_tool.dart';
 import '../../plugins/plugin_providers.dart';
-import '../../plugins/image/image_plugin.dart';
 import '../../plugins/domain/plugin.dart';
 import '../../plugins/prompts/plugin_prompt_resolution.dart';
 import '../../plugins/prompts/plugin_prompts.dart';
@@ -390,47 +389,15 @@ class ChatSendBackendService {
         : null;
     final ImageConfig imageConfig =
         drawingPreset?.config ?? _ref.read(imagePluginConfigProvider);
-    final imageTarget = drawingPreset == null
+    final imagePrompts = drawingPreset == null
         ? null
-        : ImagePlugin(
-            imageConfig,
+        : resolvePresetImagePrompts(
             _ref,
-            requestSettings: settings,
-            isRequestSnapshot: true,
-          ).promptTarget(settings);
-    // Without a usable target a bound pack still applies; 「自动」 then
-    // falls back to the plugin's default pack.
-    ResolvedPromptPack? imagePrompts;
-    if (drawingPreset != null) {
-      final format = imageTarget?.format ?? 'openai';
-      final model = imageTarget?.model ?? '';
-      try {
-        imagePrompts = resolveDrawingPrompts(
-          promptPacks,
-          drawingPreset,
-          rolePromptPackId: personaParts.drawingPromptPackId,
-          roleDrawingPrompt: personaParts.customDrawingPrompt,
-          format: format,
-          model: model,
-        );
-      } on PromptPackMissingException {
-        // A binding to a pack that is gone never breaks the turn: this one
-        // matches automatically, and the preset editor shows the problem.
-        AppLogger.warning(
-          'PromptPacks',
-          '绘图提示词包不可用，本次按模型自动匹配',
-          metadata: {'presetId': drawingPreset.id},
-        );
-        imagePrompts = resolveDrawingPrompts(
-          promptPacks,
-          drawingPreset.copyWith(prompts: drawingPreset.prompts.withPack(null)),
-          rolePromptPackId: null,
-          roleDrawingPrompt: personaParts.customDrawingPrompt,
-          format: format,
-          model: model,
-        );
-      }
-    }
+            settings,
+            drawingPreset,
+            personaParts,
+            promptPacks,
+          );
     // 旧选择已经在预设迁移中收成值，不能在执行时再覆盖快照。
     const String? boundImageToolPresetName = null;
     const String? boundImageArtistPresetName = null;

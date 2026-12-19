@@ -28,7 +28,7 @@ API 已覆盖文档、附件、冲突、首次同步、增量同步、通知及�
 | `GET /bootstrap?epoch=...&after=0&limit=100` | 首次读取指定水位时每个对象的最新版本；后续页固定使用首包 through |
 | `GET /read?epoch=...&stage=head&after=0&through=...&limit=512` | 固定水位的近期窗口、历史补齐或当前增量；返回 documents/dependencies，按 next_cursor 翻页 |
 | `POST /missing-blobs` | `{digests:[sha256,...]}`，最多 512 项，仅返回本账号缺失的文件摘要 |
-| `POST /push` | 原子提交最多 100 个操作，返回逐操作持久化结果 |
+| `POST /push` | 处理 1–100 个操作，同一事务提交通过项和逐操作回执 |
 | `GET /pull?epoch=...&after=0&limit=100` | 按序补齐变化；后续页携带 through，按 next_cursor 继续 |
 | `GET /wait?epoch=...&after=...&timeout=25` | 最长 25 秒长轮询通知；断线后仍依靠 pull 补齐 |
 | `PUT /blobs/batch` | 合批上传 ZIP，最多 64 个文件，全部验证后发布 |
@@ -60,11 +60,15 @@ API 已覆盖文档、附件、冲突、首次同步、增量同步、通知及�
 }
 ```
 
-成功为 `status: applied`，包含提交后的 `document`；设置合并为 `status: merged`，包含最终文档及字段时间，发送端必须应用合并结果；冲突为 `status: conflict`，包含 `conflict_id` 与 `current`。重试返回第一次持久化的结果（历史回执中的“通用”字段按当前范围过滤）。相同 op_id 改内容、未知类型、缺失附件、超前版本会拒绝并回滚整批；**冲突是已持久化的结果**，原对象不改，双方版本进入独立冲突记录，同步到所有设备。
+成功为 `status: applied`，包含提交后的 `document`；设置合并为 `status: merged`，包含最终文档及字段时间，发送端必须应用合并结果；冲突为 `status: conflict`，包含 `conflict_id` 与 `current`，原对象不改，双方版本进入独立冲突记录，同步到所有设备。
+
+单条操作有可用的 `op_id`，但字段无效、文档超过 4 MiB 或内容无法提交时，返回 `{op_id, status: "rejected", code, message}`，不修改该对象或推进游标，也不影响同批其他操作。常见代码是 `invalid_mutation`、`document_too_large` 和 `client_upgrade_required`。相同请求重试返回第一次持久化的回执；修正后的操作须使用新编号。顶层请求无效、缺少可用操作编号、epoch 不匹配、重用操作编号但改了内容、缺失附件或版本超前仍拒绝整批。
 
 客户端业务修改和 dirty 修订标记同事务；编码附件后，冻结修订和 outbox 内容再上传，确认时只清理同一修订，保留上传期间的新编辑。收到结果后才能确认队列；拉取数据与 next_cursor 同事务提交。待上传修改不能被拉取覆盖。旧 bootstrap 先收齐再写库；支持 indexed_read_version=1 的客户端使用下述分阶段读取。随后从 through 接着读取增量。通知只是唤醒，不推进游标。实体删除使用 `action: delete` 墓碑；恢复使用当前版本的 `put`。消息编辑、重生成均允许，无“消息不可编辑”限制。
 
 首次合流时，两端已存在的同 ID 数据须比较内容和设置修改时间：相同完整内容与相同附件引用直接确认，不制造新版本；设置按下述规则合并，其余不同内容保留版本冲突。跨平台路径必须由客户端转换成附件标识；服务器不会读取 payload 内的 URL/本机路径。实际已提交的文件列入 blob_ids，必须先上传；消息引用的长期媒体身份列入 media_ids，先提交 media_assets 元数据即可，不要求旧原图已上传。
+
+大型 `settings` 和 `plugin_presets` 可把 `json_value` 存为 UTF-8 JSON 原件。先上传文件、以 `application/json` 提交含原件的 `media_assets`，再提交业务文档：删除内联 `json_value`，改为 `json_value_media: "aicove-media://<SHA256>"`、`json_value_bytes` 和 `json_value_sha256`，并将该摘要列入 `media_ids`。媒体 ID、原件摘要和字节数须与本账号附件一致。从 `read` 取得媒体依赖后，接收端加载原件再恢复原字段。服务器不拆分原件中的设置：原件相同可合并时钟，原件不同按文档版本保护。客户端须在外置前排除仅本地保存的设置。
 
 冲突解决和快照恢复请求为 `{op_id, device_id, epoch, expected_cursor}`。恢复前应先创建当前状态快照；恢复不会删除旧快照。快照固定已提交水位，内容由不可变变更记录重建，创建时不复制全库；分页 blob_ids 是该页引用的附件集合。独立备份文件保存加密分页清单与附件，分页内容通过摘要绑定到加密索引。v3 初版保留所有变更、操作回执和附件，不执行旧 v2 的 7 天物理清理，长期离线设备仍可补齐。将来压缩日志须另加过期游标及全量重建协议，并保全被快照引用的版本。
 

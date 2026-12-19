@@ -1,8 +1,10 @@
 """Wire contract v3. Revisions order changes; timestamps describe user history."""
 import json
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SkipValidation, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 KINDS = {
     'conversations', 'messages', 'message_blocks', 'message_projection_mappings',
@@ -13,6 +15,19 @@ KINDS = {
 PROTOCOL_VERSION = 3
 PAYLOAD_VERSION = 1
 MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
+MEDIA_URI_PREFIX = 'aicove-media://'
+MEDIA_URI_PATTERN = MEDIA_URI_PREFIX + r'[0-9a-f]{64}'
+JSON_VALUE_MEDIA_FIELDS = {'json_value_media', 'json_value_bytes', 'json_value_sha256'}
+MESSAGE_CHILD_OWNER_KEYS = {'message_blocks': 'message_id', 'message_projection_mappings': 'raw_message_id'}
+DOCUMENT_OWNER_KEYS = {
+    **MESSAGE_CHILD_OWNER_KEYS, 'messages': 'conversation_id',
+    'context_summaries': 'owner_id', 'memory_items': 'owner_id', 'memory_progress': 'owner_id',
+}
+
+
+def safe_op_id(value):
+    return (isinstance(value, str) and 1 <= len(value) <= 100 and bool(value.strip())
+            and not re.search(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff]', value))
 
 
 class Contract(BaseModel):
@@ -62,9 +77,12 @@ class Mutation(Contract):
     @classmethod
     def bounded_payload(cls, value):
         if len(canonical(value).encode()) > MAX_DOCUMENT_BYTES:
-            raise ValueError('document too large')
-        if 'setting_times_version' in value:
-            if type(value['setting_times_version']) is not int or value['setting_times_version'] != 1:
+            raise PydanticCustomError('document_too_large', 'document too large')
+        if value.get('row') and not isinstance(value['row'], dict):
+            raise ValueError('document row must be an object')
+        if 'setting_times_version' in value or 'setting_times' in value:
+            version = value.get('setting_times_version')
+            if type(version) is not int or version != 1:
                 raise ValueError('unsupported setting times version')
             times = value.get('setting_times')
             if not isinstance(times, dict) or len(times) > 1000:
@@ -76,6 +94,14 @@ class Mutation(Contract):
                         or not isinstance(stamp['device_id'], str) or len(stamp['device_id']) > 100):
                     raise ValueError('invalid setting edit stamp')
         return value
+
+    @model_validator(mode='after')
+    def document_owner(self):
+        owner_key = DOCUMENT_OWNER_KEYS.get(self.kind)
+        owner = (self.payload.get('row') or {}).get(owner_key) if owner_key else None
+        if owner is not None and (not isinstance(owner, str) or '\x00' in owner):
+            raise ValueError('invalid document row owner')
+        return self
 
     @field_validator('blob_ids', 'media_ids')
     @classmethod
@@ -100,6 +126,19 @@ class Mutation(Contract):
                 raise ValueError('media blob references do not match metadata')
         return self
 
+    @model_validator(mode='after')
+    def external_json_contract(self):
+        if not JSON_VALUE_MEDIA_FIELDS.intersection(self.payload):
+            return self
+        uri = self.payload.get('json_value_media')
+        length = self.payload.get('json_value_bytes')
+        digest = self.payload.get('json_value_sha256')
+        if (self.kind not in {'settings', 'plugin_presets'} or 'json_value' in self.payload
+                or not isinstance(digest, str) or digest not in self.media_ids
+                or uri != MEDIA_URI_PREFIX + digest or type(length) is not int or length <= 0):
+            raise ValueError('invalid external JSON reference')
+        return self
+
 
 class BlobInventory(Contract):
     digests: list[str] = Field(max_length=512)
@@ -114,7 +153,9 @@ class Push(Contract):
     protocol_version: Literal[3] = 3
     epoch: str
     device_id: str = Field(min_length=1, max_length=100)
-    mutations: list[Mutation] = Field(min_length=1, max_length=100)
+    # Individual mutation fields are validated by the engine so a valid op_id
+    # can receive a rejection without blocking the rest of the batch.
+    mutations: list[SkipValidation[Mutation]] = Field(min_length=1, max_length=100)
 
 
 class SnapshotCreate(Contract):

@@ -138,6 +138,13 @@ class _AgentApiDirectChatSupport {
       usageRecorded = true;
     }
 
+    final transport = _ModelTransportLog(
+      traceId: traceId ?? logger.traceId,
+      turnId: turnId,
+      round: round,
+      streaming: false,
+      timeout: timeout,
+    );
     var traceResponseRecorded = false;
     var apiLogRecorded = false;
     try {
@@ -154,14 +161,12 @@ class _AgentApiDirectChatSupport {
       final request = RequestControl.request('POST', requestUri)
         ..headers.addAll(headers)
         ..bodyBytes = preparedRequest.requestBodyBytes;
-      final streamedResponse = await modelTransportRequest(
-        () => _client.send(request).timeout(timeout),
-      );
+      final streamedResponse = await transport.send(_client, request);
       responseStatus = streamedResponse.statusCode;
       final resp = await modelTransportRequest(
         () => http.Response.fromStream(
           http.StreamedResponse(
-            modelTransportStream(streamedResponse.stream.timeout(timeout)).map((chunk) {
+            transport.watch(streamedResponse.stream).map((chunk) {
               receivedBytes.addAll(chunk);
               return chunk;
             }),
@@ -170,6 +175,7 @@ class _AgentApiDirectChatSupport {
           ),
         ).timeout(timeout),
       );
+      transport.complete();
       sw.stop();
 
       final responseBodyStr = utf8.decode(resp.bodyBytes);
@@ -345,6 +351,7 @@ class _AgentApiDirectChatSupport {
       throw modelRequestFailure(ModelHttpException(resp.statusCode, resp.body,
         retryAfter: ModelHttpException.parseRetryAfter(resp.headers['retry-after'])));
     } catch (e) {
+      transport.fail(e);
       sw.stop();
       // A 2xx response may be truncated before a complete JSON body arrives.
       final partialBody = utf8.decode(receivedBytes, allowMalformed: true);

@@ -5,6 +5,7 @@ import '../../../core/sync/cloud_local_write.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'dart:math';
 
@@ -81,6 +82,13 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
 
   static const String _logTag = 'SillyTavernPresetStore';
   static const String _directoryName = 'aicove/sillytavern_presets';
+  static const int maxCompositeResourceBytes =
+      SillyTavernPresetParser.maxSourceBytes;
+  static const int _backgroundThresholdBytes =
+      SillyTavernPresetParser.backgroundWorkThresholdBytes;
+
+  bool get _canRunParserInBackground =>
+      _parser.runtimeType == SillyTavernPresetParser;
 
   SillyTavernPresetStore({
     SillyTavernPresetParser parser = const SillyTavernPresetParser(),
@@ -101,6 +109,35 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
     regexAuthorized: true,
   );
 
+  /// 异步预览解析：大体积预设自动移交后台 isolate，避免阻塞界面主线程。
+  Future<SillyTavernPreset> previewSourceAsync(
+    String source, {
+    required String sourceFileName,
+  }) async {
+    if (_canRunParserInBackground &&
+        source.length > _backgroundThresholdBytes ~/ 2) {
+      return Isolate.run(
+        () => const SillyTavernPresetParser().parseSource(
+          source,
+          sourceFileName: sourceFileName,
+          regexAuthorized: true,
+        ),
+      );
+    }
+    return previewSource(source, sourceFileName: sourceFileName);
+  }
+
+  /// 直接导入已完成预览解析的预设，避免确认时对大文件二次完整解析。
+  Future<SillyTavernPreset> importParsedPreset(
+    SillyTavernPreset parsed, {
+    bool? regexAuthorized,
+  }) => _serialized(
+    () => _saveImportedPreset(
+      parsed,
+      regexAuthorized: regexAuthorized,
+    ),
+  );
+
   Future<SillyTavernPreset> importSource(
     String source, {
     required String sourceFileName,
@@ -119,11 +156,42 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
     bool? regexAuthorized,
   }) async {
     final effectiveAuthorized = regexAuthorized ?? true;
-    final preset = _parser.parseSource(
-      source,
-      sourceFileName: sourceFileName,
-      regexAuthorized: effectiveAuthorized,
-    );
+    final SillyTavernPreset preset;
+    if (_canRunParserInBackground &&
+        source.length > _backgroundThresholdBytes ~/ 2) {
+      preset = await Isolate.run(
+        () => const SillyTavernPresetParser().parseSource(
+          source,
+          sourceFileName: sourceFileName,
+          regexAuthorized: effectiveAuthorized,
+        ),
+      );
+    } else {
+      preset = _parser.parseSource(
+        source,
+        sourceFileName: sourceFileName,
+        regexAuthorized: effectiveAuthorized,
+      );
+    }
+    return _saveImportedPreset(preset, regexAuthorized: regexAuthorized);
+  }
+
+  Future<SillyTavernPreset> _saveImportedPreset(
+    SillyTavernPreset parsed, {
+    bool? regexAuthorized,
+  }) async {
+    final effectiveAuthorized = regexAuthorized ?? parsed.regexAuthorized;
+    final preset = parsed.regexAuthorized == effectiveAuthorized
+        ? parsed
+        : _parser.parseMap(
+            parsed.rawPreset,
+            sourceFileName: parsed.sourceFileName,
+            storedId: parsed.id,
+            storedName: parsed.name,
+            importedAt: parsed.importedAt,
+            regexAuthorized: effectiveAuthorized,
+            compatibilityData: parsed.compatibilityData,
+          );
     final directory = await _ensureDirectory();
     final target = File('${directory.path}/${preset.id}.json');
     if (await target.exists()) {
@@ -291,16 +359,16 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
     return List.unmodifiable(presets);
   }
 
-  Future<SillyTavernPreset> _readFile(File file) async {
-    final decoded = jsonDecode(await file.readAsString());
+  static SillyTavernPreset _parseEnvelopeString(
+    String content,
+    String expectedId,
+    SillyTavernPresetParser parser,
+  ) {
+    final decoded = jsonDecode(content);
     if (decoded is! Map) {
       throw const FormatException('Preset envelope must be an object');
     }
     final envelope = Map<String, dynamic>.from(decoded);
-    final expectedId = file.uri.pathSegments.last.replaceFirst(
-      RegExp(r'\.json$'),
-      '',
-    );
     if (envelope['id'] != expectedId) {
       throw const FormatException('预设信封与文件ID不一致');
     }
@@ -308,7 +376,7 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
     if (rawPreset is! Map) {
       throw const FormatException('Missing rawPreset');
     }
-    return _parser.parseMap(
+    return parser.parseMap(
       Map<String, dynamic>.from(rawPreset),
       sourceFileName: envelope['sourceFileName']?.toString() ?? 'preset.json',
       storedId: envelope['id']?.toString(),
@@ -319,6 +387,27 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
         envelope['compatibilityData'] as Map? ?? const {},
       ),
     );
+  }
+
+  Future<SillyTavernPreset> _readFile(File file) async {
+    final expectedId = file.uri.pathSegments.last.replaceFirst(
+      RegExp(r'\.json$'),
+      '',
+    );
+    final fileSize = await file.length();
+    if (_canRunParserInBackground && fileSize > _backgroundThresholdBytes) {
+      final path = file.path;
+      return Isolate.run(() {
+        final content = File(path).readAsStringSync();
+        return _parseEnvelopeString(
+          content,
+          expectedId,
+          const SillyTavernPresetParser(),
+        );
+      });
+    }
+    final content = await file.readAsString();
+    return _parseEnvelopeString(content, expectedId, _parser);
   }
 
   Future<void> _writePreset(
@@ -337,7 +426,15 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
       'compatibilityData': preset.compatibilityData,
     };
     final temp = File('${target.path}.tmp');
-    await temp.writeAsString(jsonEncode(envelope), flush: true);
+    final isLarge =
+        preset.prompts.fold<int>(0, (sum, p) => sum + p.content.length) >
+            _backgroundThresholdBytes ~/ 2 ||
+        preset.worldBooks.isNotEmpty ||
+        preset.regexScripts.length > 50;
+    final encoded = isLarge
+        ? await Isolate.run(() => jsonEncode(envelope))
+        : jsonEncode(envelope);
+    await temp.writeAsString(encoded, flush: true);
     await _publishFile(temp, target);
   }
 
@@ -385,8 +482,8 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
       jsonDecode(jsonEncode(preset.compatibilityData)) as Map,
     );
     change(raw, data, preset);
-    if (utf8.encode(jsonEncode(data)).length > 16 * 1024 * 1024) {
-      throw const FormatException('此组合资源超过 16 MB，请拆分预设');
+    if (utf8.encode(jsonEncode(data)).length > maxCompositeResourceBytes) {
+      throw const FormatException('此组合资源超过 128 MB，请拆分预设');
     }
     final effectiveAuthorized = regexAuthorized ?? preset.regexAuthorized;
     final updated = _parser.parseMap(
@@ -475,7 +572,7 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
     }
     if (utf8.encode(jsonEncode(raw)).length >
         SillyTavernPresetParser.maxSourceBytes) {
-      throw const FormatException('预设提示词总量超过 2 MB，请精简内容');
+      throw const FormatException('预设提示词总量超过 128 MB，请精简内容');
     }
   });
 
@@ -593,7 +690,7 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
 
   dynamic _decodeResource(String source) {
     if (utf8.encode(source).length > SillyTavernPresetParser.maxSourceBytes) {
-      throw const FormatException('资源超过 2 MB，已拒绝导入');
+      throw const FormatException('资源超过 128 MB，已拒绝导入');
     }
     return jsonDecode(source);
   }
@@ -675,14 +772,14 @@ class SillyTavernPresetStore implements TavernCompatibilityPort {
         'entryEnabled': <String, dynamic>{},
       });
     }
-    if (utf8.encode(jsonEncode(data)).length > 16 * 1024 * 1024) {
-      throw const FormatException('此组合资源超过 16 MB，请拆分预设');
+    if (utf8.encode(jsonEncode(data)).length > maxCompositeResourceBytes) {
+      throw const FormatException('此组合资源超过 128 MB，请拆分预设');
     }
     final resourceBytes = utf8
         .encode(jsonEncode({'r': regexScripts, 'b': characterBook}))
         .length;
     if (resourceBytes > SillyTavernPresetParser.maxSourceBytes) {
-      throw const FormatException('卡内资源超过 2 MB，已拒绝导入');
+      throw const FormatException('卡内资源超过 128 MB，已拒绝导入');
     }
 
     final now = DateTime.now();

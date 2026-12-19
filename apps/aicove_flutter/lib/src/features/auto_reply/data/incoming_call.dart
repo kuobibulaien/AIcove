@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/app_logger.dart';
 import '../../../core/database/database_provider.dart';
 import '../../chat/domain/conversation.dart';
+import '../../chat/services/conversation_short_window_store.dart';
 import '../../voice_call/application/active_voice_call.dart';
 import '../../voice_call/providers/voice_call_providers.dart';
 import 'incoming_call_notification.dart';
@@ -276,8 +277,11 @@ class IncomingCallNotificationBridge {
   Future<void> handleResponse(String? payload, String? actionId) async {
     final conversationId = activeReplyConversationIdOf(payload);
     if (conversationId != null) {
-      await _ref.read(backgroundMessageReprocessorProvider)
-          .reprocessRecentBackgroundMessages();
+      // Wait only for this room's committed data, never unrelated paid work.
+      await _ref.read(conversationTimelineCacheProvider)
+          .refreshBackgroundMessages(conversationId);
+      unawaited(_ref.read(backgroundMessageReprocessorProvider)
+          .reprocessRecentBackgroundMessages());
       await _onOpenConversation?.call(conversationId);
       return;
     }

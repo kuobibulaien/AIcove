@@ -131,6 +131,23 @@ Map<String, Object?>? sanitizeDiagnosticEntry(Object? entry, String name) {
       safe['build'] = safeBuild;
     }
     result['metadata'] = safe;
+  } else if (meta is Map && meta['category'] == 'modelTransport') {
+    final safe = <String, Object?>{'category': 'modelTransport'};
+    atoms(meta, safe, [
+      'traceId', 'turnId', 'operationId', 'event', 'phase', 'errorType',
+      'timeoutKind', 'retryAction',
+    ]);
+    for (final key in [
+      'pid', 'osErrorCode', 'roundIndex', 'timeoutMs', 'elapsedMs', 'status', 'bytes', 'byteIdleMs',
+      'heartbeats', 'textChars', 'reasoningChars', 'textIdleMs',
+      'attempt', 'maxRetries', 'delayMs', 'remainingBudgetMs',
+    ]) {
+      if (meta[key] is int) safe[key] = meta[key];
+    }
+    for (final key in ['streaming', 'toolObserved', 'doneMarker']) {
+      if (meta[key] is bool) safe[key] = meta[key];
+    }
+    result['metadata'] = safe;
   } else if (meta is Map &&
       const {'sync', 'backgroundDelivery'}.contains(meta['category'])) {
     final safe = <String, Object?>{};
@@ -308,7 +325,9 @@ Future<Uint8List> createDiagnosticBundle(
           final source = entry['source'];
           final lane =
               const {'ERROR', 'FATAL', 'CRITICAL'}.contains(level) ||
-                  meta?['phase'] == 'error'
+                  meta?['phase'] == 'error' ||
+                  (category == 'modelTransport' &&
+                      const {'failed', 'timeout', 'stalled'}.contains(meta?['event']))
               ? 0
               : category == 'backgroundDelivery' ||
                     source == 'BackgroundMessageReprocessor'

@@ -271,13 +271,25 @@ class CloudLocalStore {
     final known = {
       for (final row in previous) '${row['kind']}/${row['entity_id']}': row,
     };
-    for (final key in {...current.keys, ...known.keys}) {
+    // A frozen or rejected file may never have reached cloud_versions.
+    // Compare against that actual attempt, including a subsequent deletion.
+    final attempts = await rows("""
+      SELECT kind,entity_id,local_json,revision FROM cloud_outbox
+        WHERE kind IN ('settings','plugin_presets')
+      UNION ALL SELECT kind,entity_id,local_json,revision FROM cloud_quarantine
+        WHERE kind IN ('settings','plugin_presets')""");
+    final attempted = {
+      for (final row in attempts) '${row['kind']}/${row['entity_id']}': row,
+    };
+    for (final key in {...current.keys, ...known.keys, ...attempted.keys}) {
       final local = current[key];
-      final old = known[key];
+      final attempt = attempted[key];
+      final old = attempt ?? known[key];
       final kind = local?.kind ?? old!['kind'] as String;
       final id = local?.id ?? old!['entity_id'] as String;
       if (local?.localJson == old?['local_json'] &&
-          !(trackSettingTimes &&
+          !(attempt == null &&
+              trackSettingTimes &&
               await hasChangedSettingTimes(
                 kind,
                 id,
@@ -287,14 +299,27 @@ class CloudLocalStore {
       }
       // Existing dirty rows already own the pending change; avoid revising them
       // on every poll while an immutable outbox operation is being retried.
-      if ((await rows(
-        'SELECT 1 FROM cloud_dirty WHERE kind=? AND entity_id=?',
+      final dirty = await rows(
+        'SELECT revision FROM cloud_dirty WHERE kind=? AND entity_id=?',
         [kind, id],
-      )).isEmpty) {
+      );
+      if (dirty.isEmpty || dirty.single['revision'] == attempt?['revision']) {
         await mark(kind, id);
       }
     }
   }
+
+  Future<List<Map<String, dynamic>>> quarantined() => rows('''
+    SELECT kind,entity_id,revision,op_id,code,message,quarantined_at_ms
+    FROM cloud_quarantine ORDER BY quarantined_at_ms DESC,kind,entity_id''');
+
+  /// Explicit retry also works when the local fingerprint has not changed.
+  Future<void> retryQuarantined(String kind, String id) => execute(
+    '''INSERT OR IGNORE INTO cloud_dirty(kind,entity_id,revision)
+       SELECT kind,entity_id,revision+1 FROM cloud_quarantine
+       WHERE kind=? AND entity_id=?''',
+    [kind, id],
+  );
 
   Future<void> seed() async {
     for (final table in cloudTables.entries) {

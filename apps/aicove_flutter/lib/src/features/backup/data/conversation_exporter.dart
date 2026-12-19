@@ -15,6 +15,7 @@ import 'package:uuid/uuid.dart';
 import '../models/export_format.dart';
 import '../../../core/database/repositories/repositories.dart';
 import '../../../core/database/database.dart' show Message;
+import '../../../core/storage/app_data_directory.dart';
 import '../../stickers/sticker_library.dart';
 import '../../chat/id_gen.dart';
 import '../../chat/services/chat_message_processor.dart';
@@ -30,9 +31,12 @@ class ConversationExporter {
   final MessageBlockRepository _blockRepo;
   final Future<Directory> Function() _temporaryDirectoryResolver;
   final Future<Directory> Function() _documentsDirectoryResolver;
+  final Future<Directory> Function() _presetDataDirectoryResolver;
   final Future<Directory?> Function() _externalStorageDirectoryResolver;
   final Future<String> Function() _appVersionResolver;
   final Future<Directory> Function()? _outputDirectoryResolver;
+
+  static final RegExp _validPresetIdPattern = RegExp(r'^st_preset_[a-f0-9]{24}$');
 
   ConversationExporter({
     Future<MediaStore> Function()? mediaStoreResolver,
@@ -41,6 +45,7 @@ class ConversationExporter {
     required MessageBlockRepository blockRepo,
     Future<Directory> Function()? temporaryDirectoryResolver,
     Future<Directory> Function()? documentsDirectoryResolver,
+    Future<Directory> Function()? presetDataDirectoryResolver,
     Future<Directory?> Function()? externalStorageDirectoryResolver,
     Future<String> Function()? appVersionResolver,
     Future<Directory> Function()? outputDirectoryResolver,
@@ -52,6 +57,9 @@ class ConversationExporter {
             temporaryDirectoryResolver ?? getTemporaryDirectory,
         _documentsDirectoryResolver =
             documentsDirectoryResolver ?? getApplicationDocumentsDirectory,
+        _presetDataDirectoryResolver = presetDataDirectoryResolver ??
+            documentsDirectoryResolver ??
+            appDataDirectory,
         _externalStorageDirectoryResolver =
             externalStorageDirectoryResolver ?? getExternalStorageDirectory,
         _appVersionResolver = appVersionResolver ?? _defaultAppVersionResolver,
@@ -99,6 +107,7 @@ class ConversationExporter {
       final conversations = <Map<String, dynamic>>[];
       final allMessages = <Map<String, dynamic>>[];
       final fileMapping = <String, String>{}; // (注释已丢失)
+      final bundledPresetIds = <String>{};
       int totalFileCount = 0;
 
       for (var i = 0; i < conversationIds.length; i++) {
@@ -187,6 +196,14 @@ class ConversationExporter {
           }
         }
 
+        // 收集角色绑定的酒馆预设编号，打包完整正文供离线恢复。
+        if (includeSettings) {
+          final recipeId = dbConv.recipeId?.trim();
+          if (recipeId != null && _validPresetIdPattern.hasMatch(recipeId)) {
+            bundledPresetIds.add(recipeId);
+          }
+        }
+
         // 构建会话 JSON
         conversations.add(filterTransferConversation(
           {..._buildConversationJson(dbConv, fileMapping),
@@ -239,6 +256,25 @@ class ConversationExporter {
           }
 
           allMessages.add(_buildMessageJson(dbMsg, blocks, fileMapping));
+        }
+      }
+
+      // 打包角色绑定的完整酒馆预设文件（含提示词、正则与世界书），避免新设备恢复后缺失。
+      if (includeSettings && bundledPresetIds.isNotEmpty) {
+        final presetRoot = await _presetDataDirectoryResolver();
+        final presetSourceDir =
+            Directory(p.join(presetRoot.path, 'aicove', 'sillytavern_presets'));
+        if (await presetSourceDir.exists()) {
+          final presetExportDir = Directory(p.join(exportDir.path, 'tavern_presets'));
+          for (final recipeId in bundledPresetIds) {
+            final sourceFile = File(p.join(presetSourceDir.path, '$recipeId.json'));
+            if (!await sourceFile.exists()) continue;
+            if (!await presetExportDir.exists()) {
+              await presetExportDir.create(recursive: true);
+            }
+            await sourceFile.copy(p.join(presetExportDir.path, '$recipeId.json'));
+            totalFileCount++;
+          }
         }
       }
 

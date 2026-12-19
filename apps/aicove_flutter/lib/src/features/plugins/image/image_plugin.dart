@@ -932,7 +932,7 @@ class ImagePlugin extends BasePlugin {
         'ImagePlugin',
         '直连 <image> 生图失败',
         metadata: {
-          'error': e.toString(),
+          'errorType': e.runtimeType.toString(),
           'selectedProviderId': _config.selectedProviderId,
           'selectedModelId': _config.selectedModelId,
           'resolvedProviderId': resolvedTarget?.provider.id,
@@ -1379,7 +1379,7 @@ class ImagePlugin extends BasePlugin {
       AppLogger.warning(
         'ImagePlugin',
         '图片生成请求失败',
-        metadata: {...metadata, 'error': e.toString()},
+        metadata: {...metadata, 'errorType': e.runtimeType.toString()},
       );
       rethrow;
     }

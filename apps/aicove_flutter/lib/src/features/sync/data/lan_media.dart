@@ -13,7 +13,7 @@ import 'cloud_media_codec.dart';
 import 'lan_transport.dart';
 
 const lanChunkSize = 512 * 1024;
-const lanFileLimit = 128 * 1024 * 1024;
+const lanFileLimit = MediaStore.maxBlobBytes;
 typedef LanMediaRpc =
     Future<Map<String, dynamic>> Function(
       LanPeer peer,
@@ -28,6 +28,7 @@ class LanMedia {
   final MediaStore media;
   final LanMediaRpc rpc;
   final _verified = <String, (int, int, String)>{};
+  final _bodyDownloads = <String, Future<int>>{};
   String _after = '';
 
   static bool _pathTombstone(MediaAsset asset) =>
@@ -381,6 +382,63 @@ class LanMedia {
     if (download) await enqueuePrepared(peer, prepared);
   }
 
+  /// External JSON is the document itself, not a deferred attachment.
+  Future<void> prepareBody(
+    LanPeer peer,
+    String id,
+    int bytes,
+    bool Function() active,
+  ) async {
+    if (bytes > lanFileLimit) {
+      throw const LanSyncFailure('同步正文超过局域网附件 128 MiB 上限');
+    }
+    final previous = await media.load(id);
+    if (previous != null &&
+        previous.asset.mimeType == 'application/json' &&
+        previous.asset.byteLength == bytes &&
+        previous.asset.originalSha256 == id) {
+      final file = await _source(previous, id);
+      if (file != null && await file.length() == bytes) return;
+    }
+
+    // A pull and an incoming put can arrive at once for the same content.
+    // They must not append to the same resumable file independently.
+    final download = _bodyDownloads.putIfAbsent(
+      id,
+      () => _downloadBody(peer, id, bytes, active),
+    );
+    try {
+      if (await download != bytes) {
+        throw const LanSyncFailure('同步正文长度与修订记录不一致');
+      }
+    } finally {
+      if (identical(_bodyDownloads[id], download)) _bodyDownloads.remove(id);
+    }
+  }
+
+  Future<int> _downloadBody(
+    LanPeer peer,
+    String id,
+    int bytes,
+    bool Function() active,
+  ) async {
+    final response = await rpc(peer, {'method': 'media', 'id': id});
+    final asset = validate(
+      Map<String, dynamic>.from(response['asset'] as Map),
+      id,
+    );
+    if (asset.mimeType != 'application/json' ||
+        asset.originalSha256 != id ||
+        asset.originalBlob != id ||
+        asset.byteLength != bytes) {
+      throw const LanSyncFailure('同步正文原件不可用或与修订记录不一致');
+    }
+    final target = File(p.join(media.root.path, 'assets', id, 'original.json'));
+    await _download(peer, asset, id, target, active, null);
+    await media.saveReceived(LocalMedia(asset, originalPath: target.path));
+    return bytes;
+  }
+
   /// Decode dependencies arrive first; callers commit business references before
   /// enqueueing file work. The queue snapshot protects against delayed old RPCs.
   Future<List<LanPreparedMedia>> prepareIdentities(
@@ -445,7 +503,9 @@ class LanMedia {
     bool Function() active,
     Future<void> Function(double)? onProgress,
   ) async {
+    final original = digest == asset.originalBlob;
     if (await target.exists() &&
+        (!original || await target.length() == asset.byteLength) &&
         (await sha256.bind(target.openRead()).first).toString() == digest) {
       return;
     }
@@ -462,6 +522,9 @@ class LanMedia {
       });
       final length = reply['length'] as int;
       final bytes = base64Decode(reply['bytes'] as String);
+      if (original && length != asset.byteLength) {
+        throw const LanSyncFailure('附件大小与资料不一致');
+      }
       if (reply['offset'] != offset ||
           length < offset ||
           length > lanFileLimit ||
@@ -491,9 +554,7 @@ class LanMedia {
           await staging.writeAsBytes([], flush: true);
           throw const LanSyncFailure('附件完整校验失败，保留已有原文件并等待重传');
         }
-        if (digest == asset.originalBlob && length != asset.byteLength) {
-          throw const LanSyncFailure('附件大小与资料不一致');
-        }
+        if (!active()) throw const LanSyncFailure('附件传输已暂停');
         await staging.rename(target.path);
         return;
       }

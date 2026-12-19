@@ -260,6 +260,12 @@ void main() {
         'entity_id': 'message',
         'revision': dirty,
         'errorType': failure.runtimeType.toString(),
+        'reason': switch (failure) {
+          LanSyncFailure(:final message) => message,
+          CloudSyncFailure(:final message) => message,
+          FormatException(:final message) => message,
+          _ => fail('Unhandled test failure type'),
+        },
       });
       expect(
         (await local.rows(
@@ -447,6 +453,13 @@ void main() {
         ['z-good', 'role', 'assistant', 'good', 2],
       );
       await a.repo.capture(scanExternal: false);
+      final warning = AppLogger.entries.value.lastWhere(
+        (entry) => entry.message == '跳过无法打包的同步记录',
+      );
+      expect(
+        warning.metadata?['reason'],
+        contains('超过 $lanMaxDocumentBytes 字节上限'),
+      );
       expect(
         await a.local.rows("SELECT * FROM lan_dirty WHERE kind='messages'"),
         isEmpty,

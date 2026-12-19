@@ -16,7 +16,7 @@ import 'package:workmanager/workmanager.dart';
 import '../../observability/background_delivery_diagnostics.dart';
 import '../../observability/model_request_ledger.dart';
 import '../../../core/database/database.dart' hide MessageBlock;
-import '../../../core/database/converters/database_converters.dart';
+import 'background_delivery.dart';
 import '../../../core/sync/cloud_local_write.dart';
 import '../../../core/media/media_store.dart';
 import '../../../core/sync/cloud_setting_policy.dart';
@@ -29,7 +29,8 @@ import 'context_analyzer.dart';
 import 'auto_reply_trigger_controller.dart';
 import '../../../core/database/repositories/repositories.dart';
 import '../../chat/domain/message.dart' as model;
-import '../../chat/services/chat_history_store.dart';
+import '../../../core/app_logger.dart';
+import '../../../core/network/windows_proxy_http_overrides.dart';
 import '../../chat/services/chat_message_processor.dart';
 import '../../content_tags/domain/content_tag_scanner.dart';
 import '../../plugins/image/image_plugin.dart' show ImagePlugin;
@@ -272,12 +273,15 @@ Future<void> _rescheduleBackgroundTask({
       ? const Duration(minutes: 1)
       : delay;
   final retryAt = DateTime.now().add(normalizedDelay);
+  final trigger = await _loadBackgroundTrigger(triggerId, data['convId'] as String? ?? '');
+  final needsNetwork = trigger == null || !trigger.hasCachedContent ||
+      BackgroundMessageReprocessor.needsNetwork(trigger.cachedContent!);
   await Workmanager().registerOneOffTask(
     'trigger_$triggerId',
     taskNameActiveReply,
     initialDelay: normalizedDelay,
     inputData: data,
-    constraints: Constraints(networkType: NetworkType.connected),
+    constraints: Constraints(networkType: needsNetwork ? NetworkType.connected : NetworkType.not_required),
     existingWorkPolicy: ExistingWorkPolicy.replace,
   );
   await cloudLocalWrite(() async {
@@ -370,9 +374,26 @@ Future<AppDatabase> _taskDatabase() async {
   return _taskDb = db;
 }
 
-Future<void> _runActiveReplyTask(Map<String, dynamic> data) async {
-  _taskClock = Stopwatch()..start();
+Future<void> _runActiveReplyTask(Map<String, dynamic> data, {Stopwatch? clock}) async {
+  _taskClock = clock ?? (Stopwatch()..start());
   try {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    if (prefs.getKeys().any((key) => key.startsWith(BackgroundDeliveryDraft.prefix))) {
+      final container = _mediaContainer(await _withTaskDb((db) async => db), _taskClock!);
+      try {
+        await container.read(backgroundMessageReprocessorProvider).recoverPendingDeliveries(
+          onDelivered: (draft) async {
+            await _notifyRecovered(draft);
+            if (draft.triggerId.isNotEmpty) {
+              await _finishDeliveredTrigger(draft.triggerId, draft.row.conversationId);
+            }
+          },
+        );
+      } finally {
+        container.dispose();
+      }
+    }
     await _handleActiveReplyTask(data);
   } finally {
     final db = _taskDb;
@@ -475,27 +496,66 @@ Future<void> _appendHistoryLog({
   }
 }
 
+Future<void> _initializeHeadlessServices() async {
+  try {
+    await AppLogger.initialize();
+  } catch (error) {
+    debugPrint('Background logger initialization failed: ${error.runtimeType}');
+  }
+  try {
+    await installProxyHttpOverrides();
+  } catch (error) {
+    AppLogger.warning('Background', 'Proxy initialization failed',
+        metadata: {'errorType': error.runtimeType.toString()});
+  }
+}
+
+ProviderContainer _mediaContainer(AppDatabase db, Stopwatch clock) =>
+    ProviderContainer(overrides: [
+      databaseProvider.overrideWithValue(db),
+      backgroundMediaTimeLeftProvider.overrideWithValue(() {
+        final budget = remainingBackgroundMediaBudget(clock.elapsed);
+        final limit = Zone.current[#backgroundMediaTimeout] as Duration?;
+        return limit != null && limit < budget ? limit : budget;
+      }),
+      ...?Zone.current[#backgroundMediaOverrides] as List<Override>?,
+    ]);
+
+Future<void> _notifyRecovered(BackgroundDeliveryDraft draft) async {
+  final title = draft.notificationTitle;
+  if (title == null) return;
+  try {
+    await _showNotification(title, draft.displayText,
+        conversationId: draft.row.conversationId, triggerId: draft.triggerId);
+  } catch (error) {
+    AppLogger.warning('Background', 'Recovered notification failed',
+        metadata: {'errorType': error.runtimeType.toString()});
+  }
+}
+
 /// AlarmManager's standalone engine owns one database and provider graph for
 /// the entire run. Native completion atomically rechecks slots queued during
 /// teardown before releasing the engine's wake lease.
 @pragma('vm:entry-point')
 Future<void> proactiveAlarmEntrypoint() async {
+  final clock = Stopwatch()..start();
   AppDatabase? db;
   ProviderContainer? container;
   try {
     WidgetsFlutterBinding.ensureInitialized();
     DartPluginRegistrant.ensureInitialized();
     ModelRequestLedger.useBackgroundLane = true;
+    await _initializeHeadlessServices();
     db = AppDatabase();
     TokenUsageLedger.instance.bindDatabase(db, isBackgroundIsolate: true);
-    container = ProviderContainer(overrides: [
-      databaseProvider.overrideWithValue(db),
-    ]);
+    container = _mediaContainer(db, clock);
     final providers = container;
     providers.read(autoReplyTriggersProvider.notifier).useNativeAlarmsOnly();
     await providers.read(conversationsProvider.future);
     providers.read(analyzerSchedulerProvider).useNativeAlarmsOnly();
     await providers.read(autoReplyTriggersProvider.future);
+    await providers.read(backgroundMessageReprocessorProvider)
+        .recoverPendingDeliveries(onDelivered: _notifyRecovered);
     await drainProactiveAlarmSlots(
       trigger: () => providers.read(autoReplyTriggersProvider.notifier)
           .pollDueTriggersForAlarm(),
@@ -513,6 +573,7 @@ Future<void> proactiveAlarmEntrypoint() async {
         await db?.close();
       }
     } finally {
+      await AppLogger.flush().timeout(const Duration(seconds: 2), onTimeout: () {});
       await AndroidKeepAliveManager.completeHeadlessAlarmRun();
     }
   }
@@ -536,14 +597,19 @@ Future<void> drainProactiveAlarmSlots({
 @pragma('vm:entry-point')
 void callbackDispatcher() {
   Workmanager().executeTask((task, inputData) async {
+    final clock = Stopwatch()..start();
     DartPluginRegistrant.ensureInitialized();
     ModelRequestLedger.useBackgroundLane = true;
 
-    if (task == taskNameActiveReply && inputData != null) {
-      print('[Background] Active Reply Task Started');
-      return _backgroundTaskResult(() => _runActiveReplyTask(inputData));
+    await _initializeHeadlessServices();
+    try {
+      if (task == taskNameActiveReply && inputData != null) {
+        return await _backgroundTaskResult(() => _runActiveReplyTask(inputData, clock: clock));
+      }
+      return true;
+    } finally {
+      await AppLogger.flush().timeout(const Duration(seconds: 2), onTimeout: () {});
     }
-    return Future.value(true);
   });
 }
 
@@ -776,7 +842,7 @@ Future<void> _handleActiveReplyTask(Map<String, dynamic> data) async {
   }
 
   Future<bool> cancelIfStale() async {
-    final reason = await _backgroundDeliveryInvalidReason(
+    final reason = await backgroundDeliveryInvalidReason(
       await _taskDatabase(),
       conversationId: convId,
       triggerId: triggerId,
@@ -972,6 +1038,7 @@ Future<void> _handleActiveReplyTask(Map<String, dynamic> data) async {
     reachOutKind: deliveryTrigger?.reachOutKind,
   );
 
+  if (await cancelIfStale()) return;
   // 开始送达：仍持有认领、仍是负责设备才写消息；生成期间被另一方或另一台
   // 设备接管则放弃，避免重复。
   // 交给另一台设备时放掉本机认领（用户回到本机还能马上再触发），并直接放弃：
@@ -1014,9 +1081,13 @@ Future<void> _handleActiveReplyTask(Map<String, dynamic> data) async {
       storagePayload,
       triggerId: triggerId,
       messageId: messageId,
+      characterName: characterName,
     );
   } catch (_) {
-    if (claimToken != null) {
+    // A staged reply is recoverable without reopening the generation claim.
+    if (claimToken != null &&
+        !await BackgroundDeliveryDraft.exists(messageId) &&
+        await MessageRepository(await _taskDatabase()).getById(messageId) == null) {
       await _withClaimStore(
         (store) => store.abortDelivery(triggerId, claimToken!),
         fallback: null,
@@ -1035,14 +1106,7 @@ Future<void> _handleActiveReplyTask(Map<String, dynamic> data) async {
       success: false,
       level: AutoReplyTriggerLogLevel.error,
     );
-    // 返回 false 只表示终态取消；数据库异常已抛出并撤销送达认领。
-    if (claimToken != null) {
-      await _withClaimStore(
-        (store) => store.abortDelivery(triggerId, claimToken!),
-        fallback: null,
-        what: 'abort delivery',
-      );
-    }
+    // Cancellation never reopens a completed delivery claim.
     if (await cancelIfStale()) return;
     if (triggerId.isNotEmpty) {
       await _markTriggerTerminal(
@@ -1057,18 +1121,13 @@ Future<void> _handleActiveReplyTask(Map<String, dynamic> data) async {
       Zone.current[#afterBackgroundPersist] as Future<void> Function()?;
   await afterPersist?.call();
 
-  // Capture eligibility before preparing media: a timeout can extend beyond
-  // the trigger's fire window, but the message was delivered within it.
-  final mayNotify = await _isBackgroundDeliveryCurrent(
+  final mayNotify = await backgroundDeliveryInvalidReason(
     await _taskDatabase(),
     conversationId: convId,
     triggerId: triggerId,
-  );
-  var notificationText = storagePayload.displayText;
-  if (BackgroundMessageReprocessor.hasMediaTags(storagePayload.rawText)) {
-    notificationText =
-        await _enrichStoredBackgroundMessage(persisted) ?? notificationText;
-  }
+    claimed: true,
+  ) == null;
+  final notificationText = _notificationText(persisted, storagePayload.displayText);
 
   // Notification failures never affect the committed message.
   try {
@@ -1128,42 +1187,16 @@ Future<bool> _isBackgroundAnchorActive(
       row.replacedBy == null;
 }
 
-/// Enrichment is best effort after the message has been delivered.
-Future<String?> _enrichStoredBackgroundMessage(Message row) async {
-  ProviderContainer? container;
-  try {
-    final db = await _taskDatabase();
-    container = ProviderContainer(overrides: [
-      databaseProvider.overrideWithValue(db),
-      ...?Zone.current[#backgroundMediaOverrides] as List<Override>?,
-    ]);
-    final complete = await container
-        .read(backgroundMessageReprocessorProvider)
-        .reprocessMessage(
-          row,
-          timeout: (Zone.current[#backgroundMediaTimeout] as Duration?) ??
-              backgroundMediaBudget,
-          skipClaimGuard: true,
-        );
-    if (!complete) return null;
-    final updated = await MessageRepository(db).getById(row.id);
-    if (updated?.rawPayload case final rawPayload?) {
-      final text = ChatMessageProjectionCodec.displayReplyText(
-        jsonDecode(rawPayload) as Map<String, dynamic>,
-      )?.trim();
-      if (text != null && text.isNotEmpty) {
-        return _resolveBackgroundDisplayText(
-          rawText: text,
-          processedText: chatMessageProcessor.stripPluginTags(text).trim(),
-        );
-      }
-    }
-  } catch (e) {
-    print('[Background] Media enrichment failed: ${e.runtimeType}');
-  } finally {
-    container?.dispose();
-  }
-  return null;
+String _notificationText(Message row, String fallback) {
+  if (row.rawPayload == null) return fallback;
+  final payload = jsonDecode(row.rawPayload!) as Map<String, dynamic>;
+  if (payload['bg_reprocessed'] != true) return fallback;
+  final text = ChatMessageProjectionCodec.displayReplyText(payload)?.trim();
+  if (text == null || text.isEmpty) return fallback;
+  return _resolveBackgroundDisplayText(
+    rawText: text,
+    processedText: chatMessageProcessor.stripPluginTags(text).trim(),
+  );
 }
 
 /// 无界面装配：在本 isolate 内建一个 ProviderContainer，经聊天装配入口
@@ -1281,60 +1314,12 @@ Future<bool> _isBackgroundDeliveryCurrent(
   required String conversationId,
   required String triggerId,
 }) async =>
-    await _backgroundDeliveryInvalidReason(
+    await backgroundDeliveryInvalidReason(
       db,
       conversationId: conversationId,
       triggerId: triggerId,
     ) ==
     null;
-
-Future<String?> _backgroundDeliveryInvalidReason(
-  AppDatabase db, {
-  required String conversationId,
-  required String triggerId,
-}) async {
-  final conversation = await ConversationRepository(db).getById(conversationId);
-  if (conversation == null || conversation.deletedAt != null) {
-    return 'conversation_deleted';
-  }
-  if (!(await ProactiveOwnership.load()).owns(conversationId) || (await ModelRequestLedger.instance.activeRemoteRunsForConversation(conversationId)).isNotEmpty) {
-    return 'other_device';
-  }
-  if (triggerId.isEmpty) return null; // Legacy tasks have no trigger snapshot.
-  final trigger = await _loadBackgroundTrigger(triggerId, conversationId);
-  if (trigger == null || !trigger.isActive) return 'trigger_inactive';
-  if (trigger.source == TriggerSource.aiScheduler &&
-      !ConversationConverter.fromDb(conversation).allowsPlugin('trigger')) {
-    return 'trigger_plugin_disabled';
-  }
-  final now = DateTime.now();
-  if (trigger.isOverdue(now)) return AutoReplyTrigger.missedFireWindowReason;
-  final latestUser =
-      await (db.select(db.messages)
-            ..where(
-              (row) =>
-                  row.conversationId.equals(conversationId) &
-                  row.role.equals('user') &
-                  row.deletedAt.isNull() &
-                  row.replacedBy.isNull(),
-            )
-            ..orderBy([
-              (row) => OrderingTerm.desc(row.createdAt),
-              (row) => OrderingTerm.desc(row.id),
-            ])
-            ..limit(1))
-          .getSingleOrNull();
-  return trigger.shouldExpire(
-        currentLastUserMessageId: latestUser?.id,
-        currentLastUserMessageAt: latestUser == null
-            ? null
-            : DateTime.fromMillisecondsSinceEpoch(latestUser.createdAt),
-        isChatActive: false,
-        now: now,
-      )
-      ? 'trigger_context_expired'
-      : null;
-}
 
 /// 一个触发器只对应一条主动消息：编号固定，崩溃后重试不会重复写入。
 String backgroundTriggerMessageId(String triggerId) => 'bg_trigger_$triggerId';
@@ -1448,14 +1433,14 @@ Future<bool> _ringInBackground({
   try {
     invalid = await cloudLocalWrite(() async {
       final db = await _taskDatabase();
-      var reason = await _backgroundDeliveryInvalidReason(
+      var reason = await backgroundDeliveryInvalidReason(
         db,
         conversationId: convId,
         triggerId: triggerId,
       );
       if (reason != null) return reason;
       await ledger.confirm(triggerId);
-      reason = await _backgroundDeliveryInvalidReason(
+      reason = await backgroundDeliveryInvalidReason(
         db,
         conversationId: convId,
         triggerId: triggerId,
@@ -1554,14 +1539,16 @@ Future<bool> _handleClaimLost({
       return true;
     case AutoReplyClaimDelivered(:final startedAt)
         when !state.isStalled(DateTime.now()):
-      // 对方若在写入中被杀，没人会再来收尾：留一次租约后的检查，改期失败
-      // 就抛出，让 WorkManager 重试。
+      // A private draft can resume as soon as its media lease expires.
+      final pending = await BackgroundDeliveryDraft.exists(
+        state.messageId ?? backgroundTriggerMessageId(triggerId),
+      );
       await _rescheduleBackgroundTask(
         triggerId: triggerId,
         data: data,
         delay:
             startedAt
-                .add(AutoReplyClaimStore.lease)
+                .add(pending ? AutoReplyClaimStore.mediaLease : AutoReplyClaimStore.lease)
                 .difference(DateTime.now()) +
             const Duration(minutes: 1),
       );
@@ -1571,6 +1558,9 @@ Future<bool> _handleClaimLost({
       );
       return false;
     case AutoReplyClaimDelivered(:final messageId):
+      if (await BackgroundDeliveryDraft.exists(messageId ?? backgroundTriggerMessageId(triggerId))) {
+        throw StateError('Pending media delivery has not completed');
+      }
       final delivered = await _isTriggerDelivered(
         convId,
         triggerId,
@@ -1656,12 +1646,13 @@ Future<void> _showNotification(
   );
 }
 
-/// 后台任务：将文字锚点、摘要和未读数写入同一个事务。
+/// 与前台共用同一条准备、落库路径。
 Future<Message?> _saveMessageToStorage(
   String convId,
   BackgroundAssistantStoragePayload payload, {
   required String messageId,
   required String triggerId,
+  required String characterName,
 }) async {
   final db = await _taskDatabase();
   final rawPayload = {
@@ -1671,23 +1662,29 @@ Future<Message?> _saveMessageToStorage(
   final beforePersist =
       Zone.current[_beforeBackgroundPersistKey] as Future<void> Function()?;
   await beforePersist?.call();
-  return ChatHistoryStore.saveBackgroundMessage(
-    database: db,
-    conversationId: convId,
-    message: model.Message(
-      id: messageId,
-      role: 'assistant',
-      content: payload.rawText,
-      createdAt: DateTime.now(),
-      rawPayload: rawPayload,
-    ),
-    summary: payload.displayText,
-    shouldCommit: () => _isBackgroundDeliveryCurrent(
-      db,
+  final container = _mediaContainer(db, _taskClock!);
+  try {
+    return await container.read(backgroundMessageReprocessorProvider).deliver(
       conversationId: convId,
       triggerId: triggerId,
-    ),
-  );
+      notificationTitle: characterName,
+      message: model.Message(
+        id: messageId,
+        role: 'assistant',
+        content: payload.rawText,
+        createdAt: DateTime.now(),
+        rawPayload: rawPayload,
+      ),
+      summary: payload.displayText,
+      shouldCommit: () => _isBackgroundDeliveryCurrent(
+        db,
+        conversationId: convId,
+        triggerId: triggerId,
+      ),
+    );
+  } finally {
+    container.dispose();
+  }
 }
 
 Future<String?> _loadTriggerTitle(

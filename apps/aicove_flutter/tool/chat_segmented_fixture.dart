@@ -95,6 +95,12 @@ class _NoAutoReply extends AnalyzerScheduler {
     required String? messageId,
     required DateTime occurredAt,
   }) async {}
+  @override
+  Future<void> recordUserSendStarted({
+    required String conversationId,
+    required String? messageId,
+    required DateTime occurredAt,
+  }) async {}
 }
 
 class SegmentedChatFixture {

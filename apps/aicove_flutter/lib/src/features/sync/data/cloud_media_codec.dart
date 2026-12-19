@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
+
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import '../../../core/media/media_asset.dart';
@@ -7,12 +9,38 @@ import '../../../core/media/media_store.dart';
 import 'cloud_document.dart';
 import '../../chat/services/chat_message_projection_codec.dart';
 
-/// Only attachment references are rewritten; prompt text, tags and call
-/// arguments retain their original structure and values.
+/// Attachment references are portable, and large settings bodies travel as
+/// originals instead of taking up space in the document envelope.
 class CloudMediaCodec {
   CloudMediaCodec(this.media, {this.allowNetworkDownload = true});
   final MediaStore media;
   final bool allowNetworkDownload;
+
+  static const _externalBodyKinds = {'plugin_presets', 'settings'};
+  static const _inlineBodyLimit = 2 * 1024 * 1024;
+  static const _bodyReference = 'json_value_media';
+  static const _bodyBytes = 'json_value_bytes';
+  static const _bodySha256 = 'json_value_sha256';
+
+  /// Validates the descriptor without looking up or downloading a local file.
+  static String? externalBodyId(Map<String, dynamic> payload) {
+    if (!payload.containsKey(_bodyReference) &&
+        !payload.containsKey(_bodyBytes) &&
+        !payload.containsKey(_bodySha256)) {
+      return null;
+    }
+    final sha256 = payload[_bodySha256];
+    final byteLength = payload[_bodyBytes];
+    if (payload.containsKey('json_value') ||
+        !validMediaId(sha256) ||
+        payload[_bodyReference] != 'aicove-media://$sha256' ||
+        byteLength is! int ||
+        byteLength <= 0 ||
+        byteLength > MediaStore.maxBlobBytes) {
+      throw const FormatException('外置设置正文的引用、长度或校验值无效');
+    }
+    return sha256 as String;
+  }
 
   static Map<String, dynamic> normalizeMessagePayload(
     String kind,
@@ -189,6 +217,7 @@ class CloudMediaCodec {
 
   /// A remote attachment must never address a file on the receiving device.
   static void validateWirePaths(Map<String, dynamic> payload) {
+    externalBodyId(payload);
     void visit(
       Object? value,
       String key, {
@@ -244,6 +273,7 @@ class CloudMediaCodec {
 
   Future<CloudWireDocument> encode(CloudLocalDocument document) async {
     final ids = <String>{};
+    final externalBodyKind = _externalBodyKinds.contains(document.kind);
     final originalRequired =
         document.kind != 'messages' && document.kind != 'message_blocks';
     final row = document.payload['row'];
@@ -271,6 +301,7 @@ class CloudMediaCodec {
             imageNode ||
             const {'audio', 'file', 'video', 'input_audio'}.contains(type);
         final result = <String, dynamic>{};
+        var changed = false;
         // Generated blocks often carry both an expiring URL and a durable local
         // copy. Register the existing copy once and preserve one media identity.
         String? preferred;
@@ -288,7 +319,7 @@ class CloudMediaCodec {
         }
         for (final entry in value.entries) {
           final name = entry.key.toString();
-          result[name] =
+          final next =
               preferred != null &&
                   const {
                     'url',
@@ -308,17 +339,26 @@ class CloudMediaCodec {
                       name == 'images',
                   attachment: attachmentNode,
                 );
+          result[name] = next;
+          changed =
+              changed || entry.key is! String || !identical(next, entry.value);
         }
-        return result;
+        return externalBodyKind && !changed ? value : result;
       }
       if (value is List) {
         final result = <Object?>[];
+        var changed = false;
         for (final item in value) {
-          result.add(
-            await visit(item, key, image: image, attachment: attachment),
+          final next = await visit(
+            item,
+            key,
+            image: image,
+            attachment: attachment,
           );
+          result.add(next);
+          changed = changed || !identical(next, item);
         }
-        return result;
+        return externalBodyKind && !changed ? value : result;
       }
       if (value is! String || value.isEmpty) return value;
       if (_jsonColumns.contains(key) || key == 'json_value') {
@@ -328,9 +368,15 @@ class CloudMediaCodec {
         } on FormatException {
           return value;
         }
-        return jsonEncode(
-          await visit(decoded, '', image: image, attachment: attachment),
+        final next = await visit(
+          decoded,
+          '',
+          image: image,
+          attachment: attachment,
         );
+        return externalBodyKind && identical(decoded, next)
+            ? value
+            : jsonEncode(next);
       }
       if (const {
         'text',
@@ -448,7 +494,30 @@ class CloudMediaCodec {
         return record.asset.reference;
       },
     );
-    final result = await visit(stickers, '') as Map<String, dynamic>;
+    var result = await visit(stickers, '') as Map<String, dynamic>;
+    final body = result['json_value'];
+    if (externalBodyKind && body is String) {
+      final bytes = utf8.encode(body);
+      if (bytes.length > MediaStore.maxBlobBytes) {
+        throw CloudBodyTooLarge(bytes.length);
+      }
+      if (bytes.length > _inlineBodyLimit ||
+          utf8.encode(jsonEncode(result)).length > _inlineBodyLimit) {
+        final record = await media.registerBytes(
+          bytes,
+          mimeType: 'application/json',
+          createdAtMs: at,
+        );
+        final asset = record.asset;
+        ids.add(asset.id);
+        result = {
+          ...result,
+          _bodyReference: asset.reference,
+          _bodyBytes: bytes.length,
+          _bodySha256: asset.id,
+        }..remove('json_value');
+      }
+    }
     return CloudWireDocument(result, ids.toList()..sort());
   }
 
@@ -456,6 +525,19 @@ class CloudMediaCodec {
     String kind,
     Map<String, dynamic> payload,
   ) async {
+    final externalBodyKind = _externalBodyKinds.contains(kind);
+    final bodyId = externalBodyId(payload);
+    if (bodyId != null) {
+      if (!externalBodyKind) {
+        throw const FormatException('此数据类型不支持外置设置正文');
+      }
+      final body = await _readExternalBody(bodyId, payload[_bodyBytes] as int);
+      payload = {...payload, 'json_value': body}
+        ..remove(_bodyReference)
+        ..remove(_bodyBytes)
+        ..remove(_bodySha256);
+      validateWirePaths(payload);
+    }
     Future<Object?> visit(
       Object? value,
       String key, {
@@ -468,21 +550,28 @@ class CloudMediaCodec {
             value['type'] == 'image_url' ||
             value['type'] == 'input_image';
         final result = <String, dynamic>{};
+        var changed = false;
         for (final entry in value.entries) {
-          result[entry.key.toString()] = await visit(
+          final next = await visit(
             entry.value,
             entry.key.toString(),
             imageBlock: block,
           );
+          result[entry.key.toString()] = next;
+          changed =
+              changed || entry.key is! String || !identical(next, entry.value);
         }
-        return result;
+        return externalBodyKind && !changed ? value : result;
       }
       if (value is List) {
         final list = <Object?>[];
+        var changed = false;
         for (final item in value) {
-          list.add(await visit(item, key, imageBlock: imageBlock));
+          final next = await visit(item, key, imageBlock: imageBlock);
+          list.add(next);
+          changed = changed || !identical(next, item);
         }
-        return list;
+        return externalBodyKind && !changed ? value : list;
       }
       if (value is! String) return value;
       if (_jsonColumns.contains(key) || key == 'json_value') {
@@ -492,7 +581,10 @@ class CloudMediaCodec {
         } on FormatException {
           return value;
         }
-        return jsonEncode(await visit(decoded, '', imageBlock: imageBlock));
+        final next = await visit(decoded, '', imageBlock: imageBlock);
+        return externalBodyKind && identical(decoded, next)
+            ? value
+            : jsonEncode(next);
       }
       final id = mediaIdFromReference(value);
       if (id == null) return value;
@@ -514,4 +606,57 @@ class CloudMediaCodec {
     return await visit(normalizeMessagePayload(kind, payload), '')
         as Map<String, dynamic>;
   }
+
+  Future<String> _readExternalBody(String id, int byteLength) async {
+    try {
+      final record = await media.load(id);
+      final path = record?.originalPath;
+      if (path == null ||
+          record?.asset.mimeType != 'application/json' ||
+          record?.asset.originalSha256 != id ||
+          record?.asset.byteLength != byteLength) {
+        throw CloudExternalBodyUnavailable(id);
+      }
+      final file = await File(path).open();
+      try {
+        if (await file.length() != byteLength) {
+          throw CloudExternalBodyUnavailable(id);
+        }
+        final bytes = await file.read(byteLength + 1);
+        if (bytes.length != byteLength ||
+            sha256.convert(bytes).toString() != id) {
+          throw CloudExternalBodyUnavailable(id);
+        }
+        final body = utf8.decode(bytes);
+        // Utf8Decoder discards a leading BOM, but it is part of this value.
+        return bytes.length >= 3 &&
+                bytes[0] == 0xef &&
+                bytes[1] == 0xbb &&
+                bytes[2] == 0xbf
+            ? '\uFEFF$body'
+            : body;
+      } finally {
+        await file.close();
+      }
+    } on IOException {
+      throw CloudExternalBodyUnavailable(id);
+    } on FormatException {
+      throw CloudExternalBodyUnavailable(id);
+    }
+  }
+}
+
+/// The operation can be retried after the separately transferred body arrives.
+class CloudExternalBodyUnavailable extends CloudSyncFailure {
+  const CloudExternalBodyUnavailable(this.mediaId)
+    : super('设置正文尚未下载完成或校验失败，稍后重试');
+
+  final String mediaId;
+}
+
+class CloudBodyTooLarge extends FormatException {
+  CloudBodyTooLarge(this.byteLength)
+    : super('设置正文为 $byteLength 字节，超过 128 MiB 上限');
+
+  final int byteLength;
 }

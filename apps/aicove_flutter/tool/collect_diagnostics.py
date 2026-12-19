@@ -101,6 +101,20 @@ def normalize(entry, origin, tz):
                 if atom(build.get(key)):
                     output['build'][key] = build[key]
         output['kind'] = 'frontend'
+    elif isinstance(meta, dict) and meta.get('category') == 'modelTransport':
+        output['kind'] = 'modelTransport'
+        for key in ('traceId', 'turnId', 'operationId', 'event', 'phase', 'errorType',
+                    'timeoutKind', 'retryAction'):
+            if atom(meta.get(key)):
+                output[key] = meta[key]
+        for key in ('pid', 'osErrorCode', 'roundIndex', 'timeoutMs', 'elapsedMs', 'status', 'bytes', 'byteIdleMs',
+                    'heartbeats', 'textChars', 'reasoningChars', 'textIdleMs',
+                    'attempt', 'maxRetries', 'delayMs', 'remainingBudgetMs'):
+            if type(meta.get(key)) is int:
+                output[key] = meta[key]
+        for key in ('streaming', 'toolObserved', 'doneMarker'):
+            if isinstance(meta.get(key), bool):
+                output[key] = meta[key]
     elif isinstance(meta, dict) and meta.get('category') in ('sync', 'backgroundDelivery'):
         output['kind'] = meta['category']
         for key in ('event', 'entityId', 'messageId', 'conversationId', 'kind', 'phase', 'result', 'errorType'):
@@ -176,6 +190,12 @@ def make_summary(records, report):
     candidate_count = 0
     runs = defaultdict(list)
     missing_identity = 0
+    # A live snapshot may end mid-request. Only flag the last known milestone,
+    # and never attach another attempt's completion by shared trace or turn.
+    transport_tail = {
+        item['operationId']: number for number, item in enumerate(records, 1)
+        if item['kind'] == 'modelTransport' and item.get('operationId')
+    }
     for number, item in enumerate(records, 1):
         evidence = f'operations.jsonl:{number}'
         item['evidence'] = evidence
@@ -185,7 +205,15 @@ def make_summary(records, report):
             missing_identity += 1
         state = item.get('state', {})
         reason = None
-        if item.get('event') == 'animationDecision' and state.get('animate') and state.get('previouslyBuilt'):
+        if item['kind'] == 'modelTransport':
+            if item.get('event') in ('timeout', 'failed'):
+                reason = 'model_transport_' + item['event']
+            elif (item.get('event') not in ('bodyComplete', 'cancelled') and
+                  transport_tail.get(item.get('operationId')) == number):
+                reason = 'model_transport_no_terminal_in_snapshot'
+            elif item.get('event') == 'stalled':
+                reason = 'model_transport_stalled'
+        elif item.get('event') == 'animationDecision' and state.get('animate') and state.get('previouslyBuilt'):
             reason = 'old_bubble_animation'
         elif item.get('event') == 'ttsApplyDecision' and item.get('reason') in ('ownerRejected', 'rawInactive', 'unknownMessage'):
             reason = 'tts_result_rejected_may_be_expected_cancellation'
@@ -386,10 +414,16 @@ def print_records(output, *, event=None, trace=None, limit=200):
                 continue
             selected.append(item)
     for item in selected:
+        detail = item.get('reason', item.get('ok', '-'))
+        if item['kind'] == 'modelTransport':
+            detail = ' '.join(f'{key}={item[key]}' for key in (
+                'operationId', 'pid', 'status', 'osErrorCode', 'bytes', 'byteIdleMs', 'heartbeats', 'textChars',
+                'reasoningChars', 'textIdleMs', 'errorType', 'timeoutMs', 'attempt', 'delayMs'
+            ) if key in item)
         print('\t'.join(str(value) for value in (
             item['time'], item['kind'], item.get('event', item.get('stage', item.get('source', '-'))),
             item.get('phase', item.get('status', item.get('level', '-'))),
-            item.get('reason', item.get('ok', '-')), item.get('elapsedMs', item.get('durationMs', '-')),
+            detail, item.get('elapsedMs', item.get('durationMs', '-')),
             item.get('traceId', '-'), item.get('evidence', '-'))))
 
 

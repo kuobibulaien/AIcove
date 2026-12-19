@@ -37,6 +37,7 @@ import 'id_gen.dart' show genId;
 import 'chat_layer_providers.dart';
 import 'services/chat_frontend_message_projection_service.dart';
 import 'services/chat_history_store.dart';
+import 'services/local_pending_send_registry.dart';
 import 'services/chat_message_projection_codec.dart';
 import 'application/regenerate_guidance.dart';
 import 'services/chat_media_regeneration.dart';
@@ -220,6 +221,16 @@ class ChatActions {
             (task.userMsgId == null || task.userMsgId == messageId);
       },
     );
+  }
+
+  /// Main-UI cold-start sweep: recover sends left behind by a dead local
+  /// process without waiting for the 30-minute legacy remote threshold.
+  Future<void> recoverAllStaleLocalSends() async {
+    final conversationIds =
+        await LocalPendingSendRegistry.staleConversationIds();
+    for (final convId in conversationIds) {
+      await recoverInterruptedUserMessages(convId);
+    }
   }
 
   final Map<String, Future<void> Function()> _generationInterruptCleanups = {};
@@ -553,6 +564,33 @@ class ChatActions {
 
     // 已完成的工具步骤留在聊天里并标成已中断；清理先跑，半截正文不能等它。
     await _keepToolProgress(task, ApiRunStatus.cancelled);
+    final interruptedUserMsgId = task.userMsgId;
+    if (interruptedUserMsgId != null &&
+        interruptedUserMsgId.trim().isNotEmpty) {
+      try {
+        final stored = await _ref
+            .read(chatHistoryStoreProvider)
+            .loadMessageById(
+              interruptedUserMsgId,
+              conversationId: targetConvId,
+              preferProjection: false,
+            );
+        if (stored != null &&
+            stored.role == 'user' &&
+            stored.status == 'sending') {
+          await _sendPort.markUserMessageFailed(
+            convId: targetConvId,
+            userMsgId: interruptedUserMsgId,
+          );
+        }
+      } catch (e) {
+        AppLogger.warning(
+          'ChatActions',
+          'interrupt user message cleanup failed',
+          metadata: {'convId': targetConvId, 'error': e.toString()},
+        );
+      }
+    }
     await _releaseGenerationKeepAlive(task.id, convId: targetConvId);
     await _restoreFrontendMessagesFromHistory(targetConvId);
     return true;

@@ -47,7 +47,7 @@ class QuickJsPresetRuntime
     try {
       session = await QuickJsSession.open(
         heapBytes: 256 * 1024 * 1024,
-        maxSourceBytes: 32 * 1024 * 1024,
+        maxSourceBytes: 128 * 1024 * 1024,
         timeout: const Duration(seconds: 30),
         hostCall: (method, args, isActive) async {
           switch (method) {
@@ -103,7 +103,7 @@ class QuickJsPresetRuntime
       final result =
           jsonDecode(
                 await session.evaluate(
-                  'Promise.resolve(__spreset.init(${jsonEncode(snapshot.rawJson)})).then(v=>JSON.stringify(v))',
+                  'Promise.resolve(__spreset.init(${jsonEncode(snapshot.spresetInput)})).then(v=>JSON.stringify(v))',
                 ),
               )
               as Map;
@@ -116,9 +116,8 @@ class QuickJsPresetRuntime
       await session.evaluate(
         await rootBundle.loadString('assets/preset_runtime/transport.js'),
       );
-      final input = snapshot.rawJson;
       final transportInput = {
-        ...input,
+        ...snapshot.transportInput,
         'storage': Map<String, String>.of(_persistentStorage),
         'random': _randomBytes(),
         'callerToolChoice': snapshot.callerToolChoice,

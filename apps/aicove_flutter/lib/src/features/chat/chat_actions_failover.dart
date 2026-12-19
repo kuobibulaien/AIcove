@@ -38,6 +38,7 @@ extension ChatActionsFailover on ChatActions {
     required Future<ApiConfig> Function(String model) buildConfig,
     required Future<ApiCallResult> Function(ApiConfig config) execute,
     required AppSettings settings,
+    bool Function()? hasDeliveredVisibleContent,
   }) async {
     final generation = _activeGenerations[convId];
     final cancellation = generation?.cancellation;
@@ -122,6 +123,19 @@ extension ChatActionsFailover on ChatActions {
         if (e is KernelCancelledException) rethrow;
         if (e is ContextCompactionException) rethrow;
         cancellation?.throwIfCancelled();
+        if (hasDeliveredVisibleContent?.call() == true) {
+          AppLogger.warning(
+            'ChatActions',
+            '模型 $model 已向界面输出正文，中断后保留已生成内容，不自动切换模型',
+            metadata: {
+              'failedModel': model,
+              'attempt': index + 1,
+              'total': modelsToTry.length,
+              'error': e.toString(),
+            },
+          );
+          rethrow;
+        }
         if (isProviderRefreshTimingError(e)) {
           AppLogger.info(
             'ChatActions',

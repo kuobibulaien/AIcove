@@ -63,7 +63,7 @@ extension ChatActionsTurnRunner on ChatActions {
     String conversationId,
     Message userMessage,
   ) {
-    return _ref.read(analyzerSchedulerProvider).handleUserMessageActivity(
+    return _ref.read(analyzerSchedulerProvider).recordUserSendStarted(
           conversationId: conversationId,
           messageId: userMessage.id,
           occurredAt: userMessage.createdAt,
@@ -254,6 +254,8 @@ extension ChatActionsTurnRunner on ChatActions {
                 ));
               },
               settings: settings,
+              hasDeliveredVisibleContent: () =>
+                  streamDelivery?.hasDeliveredVisibleContent ?? false,
             ),
             convId: convId,
             runId: runId,

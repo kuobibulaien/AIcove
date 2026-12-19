@@ -17,6 +17,13 @@ abstract interface class CloudRemote {
   void close();
 }
 
+/// Legacy endpoints reject the entire request instead of returning receipts.
+/// Only content failures can be narrowed by resending smaller batches.
+class CloudMutationRejected extends CloudSyncFailure {
+  const CloudMutationRejected(this.code, super.message);
+  final String code;
+}
+
 class CloudApi implements CloudRemote {
   CloudApi(AccountConnection connection)
     : _dio = Dio(
@@ -41,16 +48,47 @@ class CloudApi implements CloudRemote {
     } on DioException catch (error) {
       final status = error.response?.statusCode;
       if (status == 401) throw const CloudSyncFailure('登录已过期，请重新登录后继续同步');
-      if (status == 413) throw const CloudSyncFailure('单条消息或附件过大，已保留本地数据');
       final data = error.response?.data;
       final detail = data is Map ? data['detail'] : null;
       if (detail is Map && detail['code'] == 'epoch_mismatch') {
         throw const CloudSyncFailure('云端数据已恢复到另一版本，已暂停同步并保留本地数据');
       }
+      if (status == 413) {
+        throw const CloudMutationRejected('http_413', '单条消息或附件过大，已保留本地数据');
+      }
+      if (status == 422 && _mutationError(detail)) {
+        throw const CloudMutationRejected('http_422', '云端无法接收这条记录，已保留本地数据');
+      }
       throw CloudSyncFailure(
         status == null ? '暂时无法连接服务器，稍后会继续同步' : '云同步请求未完成（$status），本地数据已保留',
       );
     }
+  }
+
+  // FastAPI identifies errors in the envelope separately from mutations[i].
+  // Never quarantine every row because the protocol or device is unsupported.
+  static bool _mutationError(Object? detail) {
+    if (detail is List) {
+      return detail.every((issue) {
+        final loc = issue is Map ? issue['loc'] : null;
+        if (loc is! List) return false;
+        final index = loc.indexOf('mutations');
+        return index >= 0 && loc.length > index + 1 && loc[index + 1] is int;
+      });
+    }
+    return detail is! Map ||
+        !const {
+          'invalid_protocol',
+          'unsupported_protocol',
+          'invalid_protocol_version',
+          'invalid_device_id',
+          'invalid_epoch',
+          'epoch_mismatch',
+          'future_version',
+          'missing_media',
+          'missing_blob',
+          'op_id_reused',
+        }.contains(detail['code']);
   }
 
   @override

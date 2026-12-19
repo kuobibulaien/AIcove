@@ -105,9 +105,15 @@ class MediaSyncTest(unittest.TestCase):
     def test_old_client_cannot_replace_a_complete_message_snapshot(self):
         self.push([Mutation(op_id='snapshot',kind='messages',entity_id='m',base_version=0,
             payload={'message_snapshot_version':1,'row':{'id':'m'},'message_blocks':[],'message_projection_mappings':[]})])
-        with self.assertRaises(SyncError) as caught:
-            self.push([Mutation(op_id='legacy',kind='messages',entity_id='m',base_version=1,payload={'row':{'id':'m'}})])
-        self.assertEqual(caught.exception.code,'client_upgrade_required')
+        batch = [
+            Mutation(op_id='legacy', kind='messages', entity_id='m', base_version=1, payload={'row': {'id': 'm'}}),
+            Mutation(op_id='other', kind='messages', entity_id='other', base_version=0, payload={'text': 'safe'}),
+        ]
+        result = self.push(batch)
+        self.assertEqual([(item['status'], item.get('code')) for item in result['results']],
+                         [('rejected', 'client_upgrade_required'), ('applied', None)])
+        self.assertEqual(self.push(batch), result)
+        self.assertEqual([doc['entity_id'] for doc in self.pull()['changes']], ['m', 'other'])
 
 
 if __name__ == '__main__':

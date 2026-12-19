@@ -3,7 +3,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 
-import 'package:drift/drift.dart' show Value;
+import 'package:drift/drift.dart' show Value, Variable;
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
@@ -268,6 +268,48 @@ class ConversationTimelineCache {
       messages: messages,
       syncProjectionMappings: true,
     );
+  }
+
+  /// Change only a matching cached failure, never load a window or recreate a
+  /// removed message. On rollback a newer committed image wins.
+  Future<void> setBackgroundImagePending(
+    String conversationId,
+    String messageId, {
+    required bool pending,
+  }) async {
+    if (_disposed || !loadedConversationIds.contains(conversationId)) return;
+    await _runConversationTask(conversationId, () async {
+      final current = _snapshotsByConversation[conversationId];
+      if (_disposed || current == null) return;
+      final index = current.messages.indexWhere((m) => m.id == messageId);
+      if (index < 0) return;
+      final message = current.messages[index];
+      final image = message.images.firstOrNull;
+      if (image == null ||
+          image.status != (pending ? BlockStatus.error : BlockStatus.pending)) {
+        return;
+      }
+      final messages = current.messages.toList();
+      messages[index] = message.copyWith(
+        blocks: [
+          for (final block in message.blocks!)
+            if (identical(block, image))
+              ImageBlock.fromJson({
+                ...image.toJson(),
+                'status':
+                    (pending ? BlockStatus.pending : BlockStatus.error).name,
+              })
+            else
+              block,
+        ],
+      );
+      _installSnapshot(
+        conversationId,
+        current.copyWith(messages: messages),
+        scheduleMaintenance: false,
+      );
+      _notifyConversationChanged(conversationId);
+    });
   }
 
   Future<void> replaceMessagesTransient({
@@ -603,6 +645,111 @@ class ConversationTimelineCache {
     final oldest = snapshot.oldestRawCursor;
     return oldest == null ||
         createdAt >= oldest.createdAt.millisecondsSinceEpoch;
+  }
+
+  /// Reconcile rows written through another SQLite connection without
+  /// replacing the live foreground timeline, which may contain stream drafts.
+  Future<void> refreshBackgroundMessages(String conversationId) async {
+    final id = conversationId.trim();
+    if (id.isEmpty ||
+        _disposed ||
+        (!_snapshotsByConversation.containsKey(id) &&
+            !_conversationTasks.containsKey(id))) {
+      return;
+    }
+    await _runConversationTask(id, () async {
+      final current = _snapshotsByConversation[id];
+      if (_disposed || current == null) return;
+      final cached = <String, List<Message>>{};
+      for (final message in current.messages) {
+        (cached[_messageRawSourceId(message)] ??= []).add(message);
+      }
+
+      final database = _ref.read(databaseProvider);
+      final table = database.messages;
+      final changes = await database.transaction(() async {
+        final oldest = current.hasMoreMessages ? current.oldestRawCursor : null;
+        final startTime = oldest?.createdAt.millisecondsSinceEpoch;
+        final window = oldest == null
+            ? ''
+            : 'AND created_at >= ? AND (created_at > ? OR '
+                  'rowid >= (SELECT rowid FROM messages WHERE id = ?))';
+        final windowVariables = [
+          Variable<String>(id),
+          if (startTime != null) ...[
+            Variable<int>(startTime),
+            Variable<int>(startTime),
+            Variable<String>(oldest!.messageId),
+          ],
+        ];
+        final activeWindow =
+            'FROM messages WHERE conversation_id = ? '
+            'AND deleted_at IS NULL AND replaced_by IS NULL $window';
+        // Some alarm deliveries use ordinary IDs. Include arrivals without
+        // copying the raw payload of unrelated, already-cached messages.
+        final result = await database
+            .customSelect(
+              "SELECT * $activeWindow AND (id GLOB 'bg_*' OR "
+              'id NOT IN (SELECT value FROM json_each(?))) '
+              'ORDER BY created_at, rowid',
+              variables: [
+                ...windowVariables,
+                Variable<String>(jsonEncode(cached.keys.toList())),
+              ],
+              readsFrom: {table},
+            )
+            .get();
+        final rows = [for (final row in result) table.map(row.data)];
+        if (rows.isEmpty || _disposed) return null;
+        final projected = current.copyWith(
+          messages: await _buildMessagesFromDb(rows),
+        );
+        final comparable =
+            _replaySnapshotWithResolvedDimensions(id, projected) ?? projected;
+        final byRawId = <String, List<Message>>{
+          for (final row in rows) row.id: [],
+        };
+        for (final message in comparable.messages) {
+          (byRawId[_messageRawSourceId(message)] ??= []).add(message);
+        }
+        byRawId.removeWhere((rawId, messages) {
+          final previous = cached[rawId] ?? const <Message>[];
+          return _sameTimelineProjection(previous, messages);
+        });
+        if (byRawId.isEmpty) return null;
+        // Paging counts persisted raw rows, not bubbles or stream drafts.
+        final count = await database
+            .customSelect(
+              'SELECT COUNT(*) AS total $activeWindow',
+              variables: windowVariables,
+              readsFrom: {table},
+            )
+            .getSingle();
+        return (byRawId: byRawId, rawCount: count.read<int>('total'));
+      });
+      if (_disposed || changes == null) return;
+      final installed = <String>{};
+      final merged = <Message>[];
+      for (final message in current.messages) {
+        final rawId = _messageRawSourceId(message);
+        final updated = changes.byRawId[rawId];
+        if (updated == null) {
+          merged.add(message);
+        } else if (installed.add(rawId)) {
+          merged.addAll(updated);
+        }
+      }
+      for (final entry in changes.byRawId.entries) {
+        if (installed.add(entry.key)) merged.addAll(entry.value);
+      }
+      final next = current.copyWith(
+        messages: _normalizeMessages(merged),
+        loadedRawMessageCount: changes.rawCount,
+      );
+      // Refresh only the in-memory view; the writer owns persisted mappings.
+      _installSnapshot(id, next, scheduleMaintenance: true);
+      _notifyConversationChanged(id);
+    });
   }
 
   /// Refresh committed remote changes in warm windows. This is explicit so
@@ -2367,6 +2514,40 @@ String _messageRawSourceId(Message message) {
     return sourceMessageId;
   }
   return message.id.trim();
+}
+
+bool _sameTimelineProjection(List<Message> previous, List<Message> next) {
+  if (previous.length != next.length) return false;
+  for (var i = 0; i < previous.length; i++) {
+    if (!_sameProjectionValue(
+          ChatMessageProjectionCodec.serializeMessage(previous[i]),
+          ChatMessageProjectionCodec.serializeMessage(next[i]),
+        ) ||
+        !_sameProjectionValue(previous[i].rawPayload, next[i].rawPayload)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Compare structured block data without encoding large inline media again.
+bool _sameProjectionValue(Object? left, Object? right) {
+  if (left == right) return true;
+  if (left is List && right is List) {
+    return left.length == right.length &&
+        left.indexed.every(
+          (entry) => _sameProjectionValue(entry.$2, right[entry.$1]),
+        );
+  }
+  if (left is Map && right is Map) {
+    return left.length == right.length &&
+        left.entries.every(
+          (entry) =>
+              right.containsKey(entry.key) &&
+              _sameProjectionValue(entry.value, right[entry.key]),
+        );
+  }
+  return false;
 }
 
 List<Message> _normalizeMessages(Iterable<Message> messages) {

@@ -2,7 +2,7 @@
 import json
 import re
 
-from .contracts import canonical
+from .contracts import MEDIA_URI_PATTERN, MEDIA_URI_PREFIX, canonical
 
 SETTING_KINDS = {'conversations', 'providers', 'settings'}
 META = {'client_schema', 'setting_times_version', 'setting_times'}
@@ -23,8 +23,8 @@ def media_references(payload):
             for item in value:
                 visit(item)
         elif isinstance(value, str):
-            if re.fullmatch(r'aicove-media://[0-9a-f]{64}', value):
-                referenced.add(value.removeprefix('aicove-media://'))
+            if re.fullmatch(MEDIA_URI_PATTERN, value):
+                referenced.add(value.removeprefix(MEDIA_URI_PREFIX))
             elif value.startswith(('{', '[')):
                 try:
                     visit(json.loads(value))
@@ -45,6 +45,10 @@ def _fields(kind, payload):
         return identity, fields, False
     if payload.get('storage') != 'preference':
         return None
+    if 'json_value_media' in payload:
+        # Fields inside the original are opaque. Match the whole reference as
+        # identity so unchanged originals may merge clocks, not content.
+        return content(payload), {}, False
     value = payload.get('json_value')
     encoded = False
     if isinstance(value, str):
@@ -88,6 +92,9 @@ def merge_settings(kind, current, incoming, blob_ids, media_ids):
             or set(blob_ids) != set(current['blob_ids'])):
         return None
     old = current['payload']
+    external_json = kind == 'settings' and 'json_value_media' in old
+    if external_json and set(media_ids) != set(current.get('media_ids', [])):
+        return None
     a, b = _fields(kind, old), _fields(kind, incoming)
     if a is None or b is None or a[0] != b[0]:
         return None
@@ -120,10 +127,12 @@ def merge_settings(kind, current, incoming, blob_ids, media_ids):
         if any(date is not None for date in dates):
             row['updated_at'] = max(date for date in dates if date is not None)
         payload['row'] = row
-    else:
+    elif not external_json:
         value = fields if a[0]['object_value'] else fields.get('value')
         payload['json_value'] = canonical(value) if a[2] else value
     payload['setting_times'] = times
+    if external_json:
+        return payload, media_ids
     # Only surviving references belong to the merged document. In particular,
     # a newer clear must not keep the previous wallpaper as a dependency.
     allowed = set(media_ids) | set(current.get('media_ids', []))

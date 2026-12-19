@@ -15,6 +15,7 @@ import '../domain/lan_contract.dart';
 import '../domain/lan_sync_port.dart';
 import 'cloud_document.dart';
 import 'cloud_local_store.dart';
+import 'cloud_media_codec.dart';
 import 'lan_diagnostics.dart';
 import 'lan_discovery.dart';
 import 'lan_media.dart';
@@ -644,7 +645,8 @@ class LanService implements LanSyncPort {
 
   Future<void> _receive(LanPeer peer, LanRevision revision) async {
     await _ensureBackup(peer);
-    if (!_active || peers.peers[peer.id] != peer || !peer.approved) {
+    bool active() => _active && peers.peers[peer.id] == peer && peer.approved;
+    if (!active()) {
       throw const LanSyncFailure('设备连接已停止');
     }
     if (revision.kind == 'conversations' && revision.deleted) {
@@ -658,10 +660,28 @@ class LanService implements LanSyncPort {
     final inactiveMessage =
         revision.kind == 'messages' &&
         (row?['deleted_at'] != null || row?['replaced_by'] != null);
+    final bodyId =
+        !revision.deleted &&
+            (revision.kind == 'settings' || revision.kind == 'plugin_presets')
+        ? CloudMediaCodec.externalBodyId(revision.payload)
+        : null;
+    if (bodyId != null) {
+      await media.prepareBody(
+        peer,
+        bodyId,
+        revision.payload['json_value_bytes'] as int,
+        active,
+      );
+    }
     final prepared = revision.deleted
         ? const <LanPreparedMedia>[]
-        : await media.prepareIdentities(peer, revision.mediaIds);
-    if (!_active || peers.peers[peer.id] != peer) {
+        : await media.prepareIdentities(
+            peer,
+            bodyId == null
+                ? revision.mediaIds
+                : revision.mediaIds.where((id) => id != bodyId).toList(),
+          );
+    if (!active()) {
       throw const LanSyncFailure('设备连接已停止');
     }
     await _applyRevision(peer, revision);

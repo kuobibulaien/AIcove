@@ -12,6 +12,8 @@ dependencies:
     path: packages/aicove_agent_kernel
   aicove_quickjs:
     path: packages/aicove_quickjs
+  aicove_system_proxy:
+    path: packages/aicove_system_proxy
   mime: ^1.0.6
   flutter:
     sdk: flutter

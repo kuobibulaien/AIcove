@@ -109,7 +109,11 @@ class AppLogger {
   // 写入队列
   static const int _writeBatchSize = 32;
   static final ListQueue<LogEntry> _writeQueue = ListQueue<LogEntry>();
-  static bool _isWriting = false;
+  static Completer<void>? _draining;
+  static bool get _isWriting => _draining != null;
+
+  /// Headless engines can disappear immediately after the task callback.
+  static Future<void> flush() => _draining?.future ?? Future<void>.value();
   static int _writtenEntries = 0;
   static int _failedWriteEntries = 0;
   static String? _lastWriteErrorType;
@@ -208,7 +212,7 @@ class AppLogger {
   static Future<void> _processWriteQueue() async {
     if (_isWriting || _writeQueue.isEmpty) return;
 
-    _isWriting = true;
+    _draining = Completer<void>();
     try {
       while (_writeQueue.isNotEmpty) {
         final batch = <LogEntry>[];
@@ -218,7 +222,8 @@ class AppLogger {
         await _writeBatchToFile(batch);
       }
     } finally {
-      _isWriting = false;
+      _draining!.complete();
+      _draining = null;
     }
   }
 

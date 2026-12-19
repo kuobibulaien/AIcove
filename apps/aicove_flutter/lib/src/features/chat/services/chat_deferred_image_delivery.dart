@@ -7,6 +7,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../chat_providers.dart'
     show beginConversationImageTask, endConversationImageTask;
 import '../domain/message.dart';
+import '../domain/persona_prompt_codec.dart';
+import '../../settings/app_settings.dart';
+import '../../plugins/prompts/prompt_pack_migration.dart';
+import '../../plugins/prompts/prompt_pack_store.dart';
+import '../../../core/api/request_control.dart';
 import '../../plugins/image/drawing_preset_provider.dart';
 import '../../plugins/image/image_config.dart';
 import '../../plugins/image/image_plugin.dart';
@@ -36,6 +41,34 @@ class DeferredImageJob {
   final String? sourceMessageId;
   final String? failureAnchorMessageId;
   final bool hasPlaceholder;
+}
+
+/// Only allowlisted classifications leave the image request boundary.
+class SnapshotImageFailure implements Exception {
+  const SnapshotImageFailure(this.type, this.generationSnapshot);
+
+  final String type;
+  final ImageGenerationSnapshot? generationSnapshot;
+}
+
+String _imageFailureType(String? reason) {
+  final value = reason?.toLowerCase() ?? '';
+  final http = RegExp(
+    r'\bhttp(?: status)?\s*[:=]?\s*([1-5]\d\d)\b',
+  ).firstMatch(value);
+  if (http != null) return 'http_${http[1]}';
+  if (value.contains('cancel') || value.contains('取消')) return 'cancelled';
+  if (value.contains('timeout') ||
+      value.contains('timed out') ||
+      value.contains('超时')) {
+    return 'timeout';
+  }
+  if (value.contains('no configured image')) return 'no_channel';
+  if (value.contains('disabled')) return 'disabled';
+  if (value.contains('json') || value.contains('prompt is empty')) {
+    return 'invalid_input';
+  }
+  return 'generation_failed';
 }
 
 class ChatDeferredImageDelivery {
@@ -68,6 +101,7 @@ class ChatDeferredImageDelivery {
     int? width,
     int? height,
     Map<String, dynamic>? drawingSnapshot,
+    BlockStatus status = BlockStatus.pending,
   }) {
     final plugin =
         _ref.read(pluginManagerProvider).getPlugin('image') as ImagePlugin?;
@@ -102,7 +136,7 @@ class ChatDeferredImageDelivery {
           width: width ?? dimensions?.width ?? defaults.defaultWidth,
           height: height ?? dimensions?.height ?? defaults.defaultHeight,
           generationSnapshot: generationSnapshot,
-          status: BlockStatus.pending,
+          status: status,
         ),
       ],
     );
@@ -169,15 +203,19 @@ class ChatDeferredImageDelivery {
     required String prompt,
     required String messageId,
     Map<String, dynamic>? drawingSnapshot,
+    Future<void> Function(ImageGenerationSnapshot?, bool)? beforeRequest,
+    Map<String, Object?> Function()? diagnostics,
   }) async {
     final result = await _buildImageMessage(
       convId: convId,
       prompt: prompt,
       messageId: messageId,
       drawingSnapshot: drawingSnapshot,
+      beforeRequest: beforeRequest,
+      diagnostics: diagnostics,
     );
     if (result.message == null) {
-      throw StateError('Background image preparation failed');
+      throw SnapshotImageFailure(result.failureType!, result.generationSnapshot);
     }
     return result.message!;
   }
@@ -333,73 +371,120 @@ class ChatDeferredImageDelivery {
     required String prompt,
     required String messageId,
     Map<String, dynamic>? drawingSnapshot,
+    Future<void> Function(ImageGenerationSnapshot?, bool)? beforeRequest,
+    Map<String, Object?> Function()? diagnostics,
   }) async {
-    final pluginManager = _ref.read(pluginManagerProvider);
-    var imagePlugin = pluginManager.getPlugin('image') as ImagePlugin?;
-    if (imagePlugin == null || !imagePlugin.enabled) {
+    var phase = 'plugin';
+    var rolePreset = false;
+    String? providerId;
+    ImageGenerationSnapshot? snapshot;
+    Map<String, Object?> context() => {
+      'messageId': messageId,
+      ...?diagnostics?.call(),
+      'phase': phase,
+      'rolePreset': rolePreset,
+      'providerId': snapshot?.providerId ?? providerId,
+    };
+    _ImageBuildResult failure(String type, {String? reason, String? resolved}) {
+      AppLogger.warning(
+        'ChatDeferredImageDelivery',
+        'Inline image failed',
+        metadata: {...context(), 'errorType': type},
+      );
       return _ImageBuildResult.failure(
         ChatRequestMessageBuilder.buildImageContextPayload(
           role: 'assistant',
           status: 'failed',
           rawPrompt: prompt,
-          reason: 'image_plugin_unavailable',
+          prompt: resolved,
+          reason: reason ?? type,
           imagePresent: false,
         ),
+        failureType: type,
+        generationSnapshot: snapshot,
       );
+    }
+
+    final registered =
+        _ref.read(pluginManagerProvider).getPlugin('image') as ImagePlugin?;
+    if (registered == null || !registered.enabled) {
+      return failure('image_plugin_unavailable');
     }
 
     beginConversationImageTask(_ref, convId);
     try {
+      phase = 'preset';
+      final ImagePlugin imagePlugin;
       try {
-        final ImageConfig config;
         if (drawingSnapshot != null) {
-          config = ImageConfig.fromJson(drawingSnapshot);
+          final config = ImageConfig.fromJson(drawingSnapshot);
+          providerId = config.selectedProviderId;
+          imagePlugin = ImagePlugin(
+            config,
+            _ref,
+            isRequestSnapshot: true,
+            requestSettings:
+                registered.requestSettings ??
+                await _ref.read(appSettingsProvider.future),
+            postProcessor: drawingSnapshot['postProcessor'] as String?,
+          );
         } else {
           final conversation = await _ref
               .read(conversationRepositoryProvider)
               .getById(convId);
-          if (conversation == null) throw StateError('绘图所属角色不存在');
-          config =
-              (await _ref
-                      .read(drawingPresetCatalogProvider.notifier)
-                      .resolveForPersona(conversation.personaPrompt))
-                  .config;
+          if (conversation == null) return failure('missing_conversation');
+          final settings = await _ref.read(appSettingsProvider.future);
+          final persona = PersonaPromptCodec.parse(conversation.personaPrompt);
+          await _ref.read(promptPackMigratorProvider).ensurePacks();
+          final packs = await _ref.read(promptPackProvider.notifier).library;
+          final preset = await _ref
+              .read(drawingPresetCatalogProvider.notifier)
+              .resolveForPersona(conversation.personaPrompt);
+          rolePreset =
+              persona.drawingPresetId == preset.id ||
+              persona.drawingToolPresetName != null ||
+              persona.drawingArtistPresetName != null;
+          providerId = preset.config.selectedProviderId;
+          final prompts = resolvePresetImagePrompts(
+            _ref,
+            settings,
+            preset,
+            persona,
+            packs,
+          );
+          imagePlugin = ImagePlugin(
+            preset.config,
+            _ref,
+            isRequestSnapshot: true,
+            requestSettings: settings,
+            prompts: prompts,
+            postProcessor: prompts.pack.postProcessor,
+          );
         }
-        imagePlugin = ImagePlugin(config, _ref, isRequestSnapshot: true, postProcessor: drawingSnapshot?['postProcessor'] as String?);
-      } catch (e) {
-        return _ImageBuildResult.failure(
-          ChatRequestMessageBuilder.buildImageContextPayload(
-            role: 'assistant',
-            status: 'failed',
-            rawPrompt: prompt,
-            reason: e.toString(),
-            imagePresent: false,
-          ),
+      } catch (error) {
+        return failure(error.runtimeType.toString());
+      }
+      phase = 'generate';
+      if (beforeRequest != null) {
+        RequestControl.cancellation?.throwIfCancelled();
+        snapshot = imagePlugin.buildPendingSnapshot(prompt: prompt);
+        await beforeRequest(snapshot, rolePreset);
+        RequestControl.cancellation?.throwIfCancelled();
+        AppLogger.info(
+          'ChatDeferredImageDelivery',
+          'Preparing inline image',
+          metadata: context(),
         );
       }
       final result = await imagePlugin.generateInlineImage(prompt: prompt);
+      snapshot = result.generationSnapshot ?? snapshot;
       if (!result.success ||
           result.localPath == null ||
           result.localPath!.isEmpty) {
-        AppLogger.warning(
-          'ChatDeferredImageDelivery',
-          '直连 <image> 生成失败，已记录隐藏上下文',
-          metadata: {
-            'convId': convId,
-            'error': result.error,
-            'promptLength': prompt.length,
-          },
-        );
-        return _ImageBuildResult.failure(
-          ChatRequestMessageBuilder.buildImageContextPayload(
-            role: 'assistant',
-            status: 'failed',
-            rawPrompt: result.rawPrompt ?? prompt,
-            prompt: result.prompt,
-            reason: result.error ?? 'inline_image_generation_failed',
-            imagePresent: false,
-          ),
-          generationSnapshot: result.generationSnapshot,
+        return failure(
+          _imageFailureType(result.error),
+          reason: result.error,
+          resolved: result.prompt,
         );
       }
 
@@ -429,7 +514,7 @@ class ChatDeferredImageDelivery {
                 width: image.width,
                 height: image.height,
                 prompt: result.prompt ?? result.rawPrompt ?? prompt,
-                generationSnapshot: result.generationSnapshot,
+                generationSnapshot: snapshot,
               ),
           ],
           createdAt: DateTime.now(),
@@ -515,15 +600,18 @@ class ChatDeferredImageDelivery {
 
 class _ImageBuildResult {
   const _ImageBuildResult.success(this.message)
-    : failurePayload = null,
+    : failureType = null,
+      failurePayload = null,
       generationSnapshot = null;
 
   const _ImageBuildResult.failure(
     this.failurePayload, {
+    required this.failureType,
     this.generationSnapshot,
   }) : message = null;
 
   final Message? message;
+  final String? failureType;
   final Map<String, dynamic>? failurePayload;
   final ImageGenerationSnapshot? generationSnapshot;
 }

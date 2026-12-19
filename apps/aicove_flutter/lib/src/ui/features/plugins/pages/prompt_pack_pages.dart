@@ -7,6 +7,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../../features/agent_context/domain/silly_tavern_preset_parser.dart';
 import '../../../../features/plugins/prompts/prompt_pack.dart';
 import '../../../../features/plugins/prompts/prompt_pack_store.dart';
 import '../../../shared/animations/parallax_slide_page_route.dart';
@@ -153,7 +154,7 @@ Future<void> createCustomPromptPack(
   }
 }
 
-const int _maxImportBytes = 2 * 1024 * 1024;
+const int _maxImportBytes = SillyTavernPresetParser.maxSourceBytes;
 
 /// Picks a pack JSON file (or uses [rawJsonOverride]), imports it as a custom
 /// pack and opens its detail page. Cancelling the picker does nothing.
@@ -170,20 +171,36 @@ Future<void> importCustomPromptPack(
     if (rawJson == null) {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.any,
-        withData: true,
+        withData: false,
       );
       if (result == null || result.files.isEmpty) return;
       final file = result.files.single;
+      const tooLargeMessage = '文件超过 128 MB，导入不了';
       if (file.size > _maxImportBytes) {
-        throw const FormatException('文件超过 2 MB，导入不了');
+        throw const FormatException(tooLargeMessage);
       }
-      final bytes = file.bytes ?? await file.xFile.readAsBytes();
-      if (bytes.length > _maxImportBytes) {
-        throw const FormatException('文件超过 2 MB，导入不了');
+      final Stream<List<int>> stream;
+      final path = file.path;
+      if (path != null && path.isNotEmpty) {
+        stream = File(path).openRead();
+      } else if (file.readStream != null) {
+        stream = file.readStream!;
+      } else if (file.bytes != null) {
+        if (file.bytes!.length > _maxImportBytes) {
+          throw const FormatException(tooLargeMessage);
+        }
+        stream = Stream<List<int>>.value(file.bytes!);
+      } else {
+        stream = file.xFile.openRead();
       }
       try {
-        rawJson = utf8.decode(bytes);
-      } on FormatException {
+        rawJson = await SillyTavernPresetParser.decodeBoundedByteStream(
+          stream,
+          maxBytes: _maxImportBytes,
+          tooLargeMessage: tooLargeMessage,
+        );
+      } on FormatException catch (e) {
+        if (e.message == tooLargeMessage) rethrow;
         throw const FormatException('这个文件打不开，可能已经损坏');
       }
       fallbackName ??= file.name.toLowerCase().endsWith('.json')

@@ -2,12 +2,15 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:aicove_flutter/src/core/models/block_status.dart';
+import 'package:aicove_flutter/src/core/models/message_block.dart';
 import 'package:aicove_flutter/src/core/database/database.dart' as db;
 import 'package:aicove_flutter/src/core/database/database_provider.dart';
 import 'package:aicove_flutter/src/core/database/repositories/conversation_repository.dart';
 import 'package:aicove_flutter/src/features/chat/chat_providers.dart';
 import 'package:aicove_flutter/src/features/chat/conversation_providers.dart';
 import 'package:aicove_flutter/src/features/chat/domain/conversation.dart';
+import 'package:aicove_flutter/src/features/chat/domain/message.dart';
 import 'package:aicove_flutter/src/features/chat/services/chat_deferred_image_delivery.dart';
 import 'package:aicove_flutter/src/features/chat/services/chat_pending_tts_resolver.dart';
 import 'package:aicove_flutter/src/features/chat/services/chat_tts_handler.dart';
@@ -34,7 +37,7 @@ class _Speech extends TtsPlayerManager {
   @override
   Future<void> addEvents(List<PluginEvent> items) async => events.addAll(items);
 
-  void finish(int index, {bool success = true}) {
+  void finish(int index, {bool success = true, String? audioUrl}) {
     if (!finished.add(index)) return;
     final event = events[index];
     results.add(
@@ -45,7 +48,7 @@ class _Speech extends TtsPlayerManager {
         status: success
             ? TtsPlayItemStatus.completed
             : TtsPlayItemStatus.failed,
-        audioUrl: success ? '/test-only/$index.wav' : null,
+        audioUrl: success ? audioUrl ?? '/test-only/$index.wav' : null,
       ),
     );
   }
@@ -130,6 +133,171 @@ void main() {
       shouldApplyResult: shouldApplyResult,
     ),
   );
+
+  PluginEvent voiceEvent() => PluginEvent(
+    pluginId: 'tts',
+    type: 'tts_convert',
+    data: const {'text': 'speech', 'originalText': 'speech'},
+  );
+
+  Future<List<Message>> prepareSnapshot(
+    ChatTtsHandler handler,
+    String reply,
+    List<PluginEvent> events, {
+    bool fallbackFailedMedia = false,
+    bool ttsEnabled = true,
+  }) {
+    for (final event in events.where((event) => event.type == 'tts_convert')) {
+      VoiceRequest(ownerId: 'b').attach(event);
+    }
+    return handler.prepareBackgroundSnapshot(
+      convId: 'b',
+      rawMessage: Message(
+        id: 'raw',
+        role: 'assistant',
+        content: reply,
+        createdAt: DateTime(2026),
+      ),
+      buildResult: const AssistantMessageBuildResult(
+        messages: [],
+        lastMessageText: '',
+      ),
+      replyText: reply,
+      pluginEvents: events,
+      ttsEnabled: ttsEnabled,
+      fallbackFailedMedia: fallbackFailedMedia,
+    );
+  }
+
+  test('missing voice manager fails retry but permits terminal text', () async {
+    final noVoiceContainer = ProviderContainer(
+      overrides: [ttsPlayerManagerProvider.overrideWithValue(null)],
+    );
+    addTearDown(noVoiceContainer.dispose);
+    final handler = ChatTtsHandler(noVoiceContainer.read(_refProvider));
+    const reply = '<tts>speech</tts>';
+    await expectLater(
+      prepareSnapshot(handler, reply, [voiceEvent()]),
+      throwsA(
+        isA<StateError>().having(
+          (error) => error.message,
+          'message',
+          contains('TTS manager'),
+        ),
+      ),
+    );
+    final terminal = await prepareSnapshot(
+      handler,
+      reply,
+      [voiceEvent()],
+      fallbackFailedMedia: true,
+    );
+    final disabled = await prepareSnapshot(
+      handler,
+      reply,
+      [voiceEvent()],
+      ttsEnabled: false,
+    );
+    expect(terminal.single.displayText, 'speech');
+    expect(disabled.single.displayText, 'speech');
+  });
+
+  test('empty or whitespace voice results fail a retry', () async {
+    for (final (index, url) in ['', ' '].indexed) {
+      final pending = prepareSnapshot(
+        ChatTtsHandler(ref),
+        '<tts>speech</tts>',
+        [voiceEvent()],
+      );
+      final checked = expectLater(
+        pending,
+        throwsA(
+          isA<StateError>().having(
+            (error) => error.message,
+            'message',
+            contains('TTS audio'),
+          ),
+        ),
+      );
+      speech.finish(index, audioUrl: url);
+      await checked;
+    }
+  });
+
+  test(
+    'progress preserves later local segments and advances only successful media',
+    () async {
+      conversations.pending['b'] = Completer<db.Conversation?>()..complete(null);
+      final progress = BackgroundSnapshotProgress();
+      final pending = progress.run(
+        () => prepareSnapshot(
+          ChatTtsHandler(ref),
+          '<tts>first</tts><tts>second</tts><image>scene</image>'
+          '<sticker tag="wave"/>tail',
+          [
+            voiceEvent(),
+            PluginEvent(pluginId: 'image', type: 'image_generate', data: {}),
+            PluginEvent(
+              pluginId: 'sticker',
+              type: 'sticker_convert',
+              data: const {'tag': 'wave', 'assetPath': 'assets/wave.png'},
+            ),
+          ],
+          fallbackFailedMedia: true,
+        ),
+      );
+      final before = progress.messages;
+      expect(before.map((message) => message.displayText), [
+        'first',
+        'second',
+        '[图片]',
+        '[表情]',
+        'tail',
+      ]);
+      expect(before[2].images.single.status, BlockStatus.error);
+      expect(before[2].images.single.prompt, 'scene');
+      speech.finish(0);
+      await Future<void>.delayed(Duration.zero);
+      expect(progress.messages.first.audios.single.url, '/test-only/0.wav');
+      expect(before.first.displayText, 'first');
+      speech.finish(1, success: false);
+      final messages = await pending;
+      expect(messages.first.audios.single.url, '/test-only/0.wav');
+      expect(messages[3].blocks!.single, isA<EmojiBlock>());
+      expect(messages.skip(1).map((message) => message.displayText), [
+        'second',
+        '[图片]',
+        '[表情]',
+        'tail',
+      ]);
+      expect(messages, progress.messages);
+    },
+  );
+
+  test('strict image failure leaves a safe snapshot for the caller', () async {
+    conversations.pending['b'] = Completer<db.Conversation?>()..complete(null);
+    final progress = BackgroundSnapshotProgress();
+    await expectLater(
+      progress.run(
+        () => prepareSnapshot(
+          ChatTtsHandler(ref),
+          'lead<image>scene</image>tail',
+          [PluginEvent(pluginId: 'image', type: 'image_generate', data: {})],
+          ttsEnabled: false,
+        ),
+      ),
+      throwsA(isA<SnapshotImageFailure>().having(
+        (e) => e.type, 'type', 'missing_conversation',
+      )),
+    );
+    expect(progress.messages[1].images.single.status, BlockStatus.error);
+    expect(progress.messages[1].images.single.prompt, 'scene');
+    expect(progress.messages.map((message) => message.displayText), [
+      'lead',
+      '[图片]',
+      'tail',
+    ]);
+  });
 
   test(
     'concurrent synthesis counts actual tasks and duplicate callers join',
@@ -252,7 +420,7 @@ void main() {
           )
           .toList();
       final checked = pending
-          .map((future) => expectLater(future, throwsStateError))
+          .map((future) => expectLater(future, throwsA(isA<SnapshotImageFailure>())))
           .toList();
       try {
         expect(container.read(conversationImageTaskCountProvider('a')), 1);

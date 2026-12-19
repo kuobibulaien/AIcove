@@ -16,6 +16,7 @@ class StoredSupplementInsertOp {
     required this.textCharsBefore,
     required this.forceAppendToTail,
     this.localPath,
+    this.url,
     this.width,
     this.height,
     this.prompt,
@@ -34,6 +35,7 @@ class StoredSupplementInsertOp {
   final int textCharsBefore;
   final bool forceAppendToTail;
   final String? localPath;
+  final String? url;
   final int? width, height;
   final String? prompt;
   final ImageGenerationSnapshot? generationSnapshot;
@@ -396,6 +398,7 @@ class ChatMessageProjectionCodec {
           'textCharsBefore': op.textCharsBefore,
           'forceAppendToTail': op.forceAppendToTail,
           if (op.localPath != null) 'localPath': op.localPath,
+          if (op.url != null) 'url': op.url,
           if (op.width != null) 'width': op.width,
           if (op.height != null) 'height': op.height,
           if (op.prompt != null) 'prompt': op.prompt,
@@ -554,6 +557,7 @@ class ChatMessageProjectionCodec {
           textCharsBefore: textCharsBefore,
           forceAppendToTail: forceAppendToTail,
           localPath: map['localPath'] as String?,
+          url: map['url'] as String?,
           width: _readInt(map['width']), height: _readInt(map['height']),
           prompt: map['prompt'] as String?,
           generationSnapshot: ImageGenerationSnapshot.tryRead(map['generationSnapshot']),

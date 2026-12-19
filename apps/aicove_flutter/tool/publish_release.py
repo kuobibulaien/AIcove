@@ -253,7 +253,10 @@ class Release:
         app = self.test_src / APP_REL
         script = (f'tool/flutterw pub get >/dev/null 2>&1; '
                   f'tool/flutterw test --reporter json > "{self.work}/full-tests.jsonl"')
-        env = {k: v for k, v in os.environ.items() if k != 'DEEPSEEK_API_KEY'}
+        proxy_env = {'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
+                     'http_proxy', 'https_proxy', 'all_proxy'}
+        env = {k: v for k, v in os.environ.items()
+               if k != 'DEEPSEEK_API_KEY' and k not in proxy_env}
         return subprocess.Popen(['bash', '-c', script], cwd=app, env=env,
                                 stderr=open(self.work / 'test.log', 'w'))
 

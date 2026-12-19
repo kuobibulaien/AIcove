@@ -26,6 +26,11 @@ import '../../plugins/plugin_providers.dart';
 import '../../plugins/tts/tts_player_manager.dart';
 import '../../plugins/tts/voice_request.dart';
 import '../../../core/models/message_block.dart';
+import '../../../core/models/block_status.dart';
+import '../../content_tags/domain/content_tag_scanner.dart';
+import '../../plugins/plugin_content_tags.dart';
+import '../../plugins/image/image_plugin.dart';
+import '../../../core/api/request_control.dart';
 import '../../../core/app_logger.dart';
 import '../../observability/frontend_diagnostics_provider.dart';
 import '../../../core/services/android_keep_alive_manager.dart';
@@ -86,6 +91,38 @@ int _normalizedTextLength(String text) =>
 
 bool _hasPositiveDuration(Duration duration) =>
     !duration.isNegative && duration > Duration.zero;
+
+/// Local messages and per-segment fallbacks for one background preparation.
+class BackgroundSnapshotProgress {
+  BackgroundSnapshotProgress({
+    this.previous = const [],
+    this.onImageRequest,
+    this.diagnostics,
+  });
+
+  final List<Message> previous;
+  final Future<void> Function(
+    String messageId,
+    String? providerId,
+    bool rolePreset,
+  )?
+  onImageRequest;
+  final Map<String, Object?> Function()? diagnostics;
+
+  static final _zoneKey = Object();
+  static BackgroundSnapshotProgress? get _current =>
+      Zone.current[_zoneKey] as BackgroundSnapshotProgress?;
+
+  List<Message> _messages = const [];
+
+  /// A stable copy, including media already resolved by this attempt.
+  List<Message> get messages => List.unmodifiable(_messages);
+
+  Future<T> run<T>(Future<T> Function() body) {
+    _messages = const [];
+    return runZoned(body, zoneValues: {_zoneKey: this});
+  }
+}
 
 /// TTS 处理服务
 ///
@@ -225,15 +262,52 @@ class ChatTtsHandler {
     final deliveryReplyText =
         ChatMessageProjectionCodec.displayReplyText(rawMessage.rawPayload) ??
         replyText;
-    if (!pluginEvents.any(
-      (e) => e.type == 'tts_convert' || e.type == 'image_generate',
-    )) {
+    final progress = BackgroundSnapshotProgress._current;
+    final hasTtsEvents = pluginEvents.any((e) => e.type == 'tts_convert');
+    // Unclaimed tags (disabled plugin, missing channel, or over the request
+    // limit) still own a display slot, but never authorize a network call.
+    final imageEvents = pluginEvents
+        .where((e) => e.type == 'image_generate')
+        .iterator;
+    var hasEvent = imageEvents.moveNext();
+    final imageSlots = <PluginEvent>[];
+    final unavailable = <int>{};
+    for (final tag in firstPartyContentTagScanner.scan(deliveryReplyText)) {
+      if (tag is! ContentTagElement ||
+          !tag.closed ||
+          !ImagePlugin.isInlineImageElement(tag) ||
+          tag.inner.trim().isEmpty) {
+        continue;
+      }
+      if (hasEvent &&
+          (imageEvents.current.data['tag'] == null ||
+              imageEvents.current.data['tag'] == tag.raw)) {
+        imageSlots.add(imageEvents.current);
+        hasEvent = imageEvents.moveNext();
+      } else {
+        unavailable.add(imageSlots.length);
+        imageSlots.add(
+          PluginEvent(
+            pluginId: 'image',
+            type: 'image_generate',
+            data: {'tag': tag.raw},
+          ),
+        );
+      }
+    }
+    final previous = progress?.previous ?? const <Message>[];
+    final oldAudio = previous.where((m) => m.audios.isNotEmpty).toList();
+    if (!hasTtsEvents && imageSlots.isEmpty && oldAudio.isEmpty) {
+      progress?._messages = List.of(buildResult.messages);
       return buildResult.messages;
     }
     final steps = _deliveryPlanner.planSequentialSteps(
       replyText: deliveryReplyText,
-      pluginEvents: pluginEvents,
-      canGenerateTts: ttsEnabled && _ttsManager != null,
+      pluginEvents: [
+        ...pluginEvents.where((e) => e.type != 'image_generate'),
+        ...imageSlots,
+      ],
+      canGenerateTts: (hasTtsEvents && ttsEnabled) || oldAudio.isNotEmpty,
       allowTtsTextFallback: true,
       skipTextSegments: false,
       pendingTtsPlaceholderBuilder: (text) =>
@@ -246,79 +320,210 @@ class ChatTtsHandler {
         sourceMessageId: rawMessage.id,
       ),
     );
+    String segmentId(int index) => '${rawMessage.id}_segment_$index';
+    Message textMessage(String id, String content) => Message(
+      id: id,
+      role: 'assistant',
+      content: content,
+      createdAt: rawMessage.createdAt,
+      sourceMessageId: rawMessage.id,
+    );
+
+    final drawing = _drawingSnapshot(pluginEvents);
     final messages = <Message>[];
+    final skip = <int>{};
+    final retryIds = <int, String>{};
+    final oldImages = previous
+        .where(
+          (m) => m.images.isNotEmpty && !RegExp(r'__image_\d+$').hasMatch(m.id),
+        )
+        .toList();
+    final imageCount = steps
+        .where(
+          (step) => step.type == ChatSequentialMultimodalStepType.deferredImage,
+        )
+        .length;
+    Object? firstFailure;
+    var imageIndex = 0;
+    // Seed every slot before the first await. A timeout must preserve even
+    // successes that come after the stalled request in the original reply.
     for (final (index, step) in steps.indexed) {
-      final id = '${rawMessage.id}_segment_$index';
-      Message? message;
+      final id = segmentId(index);
       switch (step.type) {
         case ChatSequentialMultimodalStepType.text:
-          message = Message(
-            id: id,
-            role: 'assistant',
-            content: step.text ?? '',
-            createdAt: rawMessage.createdAt,
-            sourceMessageId: rawMessage.id,
-          );
+          messages.add(textMessage(id, step.text!));
         case ChatSequentialMultimodalStepType.sticker:
-          message = step.message;
-        case ChatSequentialMultimodalStepType.pendingTts:
-          final pending = step.message!;
-          message = Message(
-            id: pending.id,
-            role: 'assistant',
-            content: pending.blocks!.whereType<AudioBlock>().first.text ?? '',
-            createdAt: rawMessage.createdAt,
-            sourceMessageId: rawMessage.id,
-          );
-          await _pendingTtsResolver.resolveSinglePendingMessage(
-            convId: convId,
-            message: pending,
-            persistResult: false,
-            onAudioResolved: (url, duration) {
-              message = Message.fromBlocks(
-                id: pending.id,
-                role: 'assistant',
-                sourceMessageId: rawMessage.id,
-                createdAt: rawMessage.createdAt,
-                blocks: [
-                  AudioBlock(
-                    messageId: pending.id,
-                    url: url,
-                    text: pending.blocks!.whereType<AudioBlock>().first.text,
-                    durationSeconds: duration,
-                  ),
-                ],
-              );
-            },
-          );
-        case ChatSequentialMultimodalStepType.deferredImage:
-          try {
-            message = await _deferredImageDelivery.prepareSnapshotImage(
-              convId: convId,
-              prompt: step.imagePrompt!,
-              messageId: id,
-              drawingSnapshot: _drawingSnapshot(pluginEvents),
-            );
-          } catch (_) {
-            if (!fallbackFailedMedia) rethrow;
-            message = Message(
-              id: id,
-              role: 'assistant',
-              content: '[图片：${step.imagePrompt!}]',
-              createdAt: rawMessage.createdAt,
+          messages.add(
+            step.message!.copyWith(
               sourceMessageId: rawMessage.id,
+              createdAt: rawMessage.createdAt,
+            ),
+          );
+        case ChatSequentialMultimodalStepType.pendingTts:
+          final text = step.message!.audios.single.text ?? '';
+          // Older snapshots used canonical supplement IDs, not segment IDs.
+          final audio = oldAudio
+              .where(
+                (m) =>
+                    (m.id == id ||
+                        (!m.id.startsWith('${rawMessage.id}_segment_') &&
+                            m.audios.single.text?.trim() == text.trim())) &&
+                    m.audios.single.url.trim().isNotEmpty &&
+                    m.audios.single.status == BlockStatus.success,
+              )
+              .firstOrNull;
+          messages.add(audio ?? textMessage(id, text));
+          if (audio != null) oldAudio.remove(audio);
+          if (audio != null || !ttsEnabled || !hasTtsEvents) skip.add(index);
+        case ChatSequentialMultimodalStepType.deferredImage:
+          // A timeout before plugin parsing can merge surrounding text. The
+          // drawing order is stable even if subsequent text slot IDs change.
+          final old = oldImages.length == imageCount
+              ? oldImages[imageIndex]
+              : oldImages.where((m) => m.id == id).firstOrNull;
+          final images = [
+            if (old != null) ...[
+              ...old.images,
+              for (final m in previous)
+                if (m.id.startsWith('${old.id}__image_')) ...m.images,
+            ],
+          ];
+          if (old != null) retryIds[index] = old.id;
+          if (images.isNotEmpty &&
+              images.every(
+                (block) =>
+                    block.status == BlockStatus.success &&
+                    ((block.localPath?.trim().isNotEmpty ?? false) ||
+                        (block.url?.trim().isNotEmpty ?? false)),
+              )) {
+            messages.add(old!.copyWith(id: id, blocks: images));
+            skip.add(index);
+          } else {
+            messages.add(
+              old?.images.firstOrNull?.status == BlockStatus.error
+                  ? old!.copyWith(id: id)
+                  : _deferredImageDelivery.buildPendingPlaceholderMessage(
+                      messageId: id,
+                      prompt: step.imagePrompt!,
+                      createdAt: rawMessage.createdAt,
+                      sourceMessageId: rawMessage.id,
+                      drawingSnapshot: drawing,
+                      status: BlockStatus.error,
+                    ),
             );
+            if (unavailable.contains(imageIndex)) {
+              skip.add(index);
+              // No plugin event means no authorized image request to retry.
+              AppLogger.warning(
+                'ChatDeferredImageDelivery',
+                'Inline image not scheduled',
+                metadata: {
+                  ...?progress?.diagnostics?.call(),
+                  'messageId': rawMessage.id,
+                  'phase': 'plugin',
+                  'errorType': 'no_image_event',
+                },
+              );
+            }
           }
-      }
-      if (message != null) {
-        messages.add(
-          message!.copyWith(
-            sourceMessageId: rawMessage.id,
-            createdAt: rawMessage.createdAt,
-          ),
-        );
+          imageIndex++;
       }
     }
+    progress?._messages = messages;
+
+    void retainSnapshot(int index, ImageGenerationSnapshot? snapshot) {
+      if (snapshot == null) return;
+      final message = messages[index];
+      final image = message.images.single;
+      messages[index] = message.copyWith(
+        blocks: [
+          ImageBlock(
+            id: image.id,
+            messageId: message.id,
+            createdAt: image.createdAt,
+            prompt: snapshot.prompt,
+            generationSnapshot: snapshot,
+            width: snapshot.width,
+            height: snapshot.height,
+            status: BlockStatus.error,
+          ),
+        ],
+      );
+    }
+
+    for (final (index, step) in steps.indexed) {
+      if (skip.contains(index)) continue;
+      final cancellation = RequestControl.cancellation;
+      cancellation?.throwIfCancelled();
+      try {
+        final Message resolved;
+        switch (step.type) {
+          case ChatSequentialMultimodalStepType.text:
+          case ChatSequentialMultimodalStepType.sticker:
+            continue;
+          case ChatSequentialMultimodalStepType.pendingTts:
+            if (_ttsManager == null) {
+              throw StateError('Background TTS manager unavailable');
+            }
+            final pending = step.message!;
+            final id = segmentId(index);
+            Message? audioMessage;
+            await _pendingTtsResolver.resolveSinglePendingMessage(
+              convId: convId,
+              message: pending,
+              persistResult: false,
+              onAudioResolved: (url, duration) {
+                if (url.trim().isEmpty) return;
+                audioMessage = Message.fromBlocks(
+                  id: id,
+                  role: 'assistant',
+                  sourceMessageId: rawMessage.id,
+                  createdAt: rawMessage.createdAt,
+                  blocks: [
+                    AudioBlock(
+                      messageId: id,
+                      url: url,
+                      text: pending.audios.single.text,
+                      durationSeconds: duration,
+                    ),
+                  ],
+                );
+              },
+            );
+            resolved =
+                audioMessage ??
+                (throw StateError('Background TTS audio unavailable'));
+          case ChatSequentialMultimodalStepType.deferredImage:
+            resolved = await _deferredImageDelivery.prepareSnapshotImage(
+              convId: convId,
+              prompt: step.imagePrompt!,
+              messageId: segmentId(index),
+              drawingSnapshot: drawing,
+              diagnostics: progress?.diagnostics,
+              beforeRequest: (snapshot, rolePreset) async {
+                retainSnapshot(index, snapshot);
+                await progress?.onImageRequest?.call(
+                  retryIds[index] ?? segmentId(index),
+                  snapshot?.providerId,
+                  rolePreset,
+                );
+              },
+            );
+        }
+        cancellation?.throwIfCancelled();
+        messages[index] = resolved.copyWith(
+          sourceMessageId: rawMessage.id,
+          createdAt: rawMessage.createdAt,
+        );
+      } catch (error) {
+        cancellation?.throwIfCancelled();
+        if (error is SnapshotImageFailure) {
+          retainSnapshot(index, error.generationSnapshot);
+        }
+        firstFailure ??= error;
+      }
+    }
+    if (!fallbackFailedMedia && firstFailure != null) throw firstFailure;
     return messages;
   }
 

@@ -8,9 +8,50 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../chat/conversation_providers.dart';
 import '../../chat/domain/persona_prompt_codec.dart';
 import '../../settings/app_settings.dart';
+import '../../../core/app_logger.dart';
+import '../prompts/plugin_prompt_resolution.dart';
+import '../prompts/prompt_pack.dart';
 import 'drawing_preset.dart';
 import 'image_config.dart';
 import 'image_plugin.dart';
+
+/// Shared by live requests and cached replies without a request snapshot.
+ResolvedPromptPack resolvePresetImagePrompts(
+  Ref ref,
+  AppSettings settings,
+  DrawingPreset preset,
+  PersonaPromptParts persona,
+  PromptPackLibrary packs,
+) {
+  final target = ImagePlugin(
+    preset.config,
+    ref,
+    requestSettings: settings,
+    isRequestSnapshot: true,
+  ).promptTarget(settings);
+  ResolvedPromptPack resolve(DrawingPreset value, String? packId) =>
+      resolveDrawingPrompts(
+        packs,
+        value,
+        rolePromptPackId: packId,
+        roleDrawingPrompt: persona.customDrawingPrompt,
+        format: target?.format ?? 'openai',
+        model: target?.model ?? '',
+      );
+  try {
+    return resolve(preset, persona.drawingPromptPackId);
+  } on PromptPackMissingException {
+    AppLogger.warning(
+      'PromptPacks',
+      '绘图提示词包不可用，本次按模型自动匹配',
+      metadata: {'presetId': preset.id},
+    );
+    return resolve(
+      preset.copyWith(prompts: preset.prompts.withPack(null)),
+      null,
+    );
+  }
+}
 
 abstract interface class DrawingPresetTestPort {
   Future<String?> generate(String prompt);

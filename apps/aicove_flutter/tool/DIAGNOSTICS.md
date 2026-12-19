@@ -84,6 +84,21 @@ python3 tool/collect_diagnostics.py --device 3a845d3f --since 7d
 4. **提出可验证的原因。** 结合对应源码给出“事实→推断→缺少的证据”，内部记录引用故障包路径及 `operations.jsonl:行号`。不把相近时间的另一轮错误当作本次原因；日志或代码能回答的问题不交给用户。确有缺口才问一个必要问题，未知自由文本或原始消息需要另行最小范围授权。
 5. **用同一现象验收修复。** 先写复现测试再修，之后核对新运行的构建身份和相关事件，确认期望状态确实发生，而不只看测试变绿或异常日志消失。真实模型请求等仍遵守既有授权边界；无法实测就明确标为未验收。日志不足时在批准范围内补采集点再验证，不能补造历史证据。
 
+### 聊天已发出，模型一直没回
+
+先按时间和会话找到 `TURN_STARTED`，再用 `--trace <traceId> --print` 看这一轮。手机导出与电脑采集均保留 `modelTransport` 事件。按 `operationId` 区分每次 HTTP 请求（包括兼容回退），不要把同时进行的记忆整理、主动回复或重试当作原请求的返回。
+
+| 最后看到的事件 | 能确定什么 |
+|---|---|
+| `MODEL_REQUEST_SENT` | 旧追踪点，记录在调用 HTTP 客户端之前。 |
+| `dispatch` → `headers` → `firstByte` | 客户端已接手（不证明服务端收到）→ 已获 HTTP 状态码 → 已读到首批非空字节。 |
+| `firstHeartbeat`、`firstReasoning`、`firstTool`、`firstText` | 流中首次出现 SSE 注释或 ping、推理、工具调用、模型正文；正文不等于气泡已经显示。 |
+| `stalled` | 连续 30 秒无有效进展时，每次 HTTP 请求最多留一次快照。响应头、流式正文、推理、工具片段及结束标志算进展，心跳不算；整包读取按非空字节计算。`byteIdleMs`、`textIdleMs` 分别是距上次收到字节、正文的毫秒数，首次到达前省略。 |
+| `doneMarker`、`bodyComplete` | 识别到结束标志、客户端读完本次响应。并非所有协议都有结束标志；检查状态码和后续解析、投递记录。 |
+| `timeout`、`failed`、`cancelled`、`retryScheduled` | 看 `phase` 区分等待响应头、读取响应体和重试退避；`timeoutMs` 是网络超时设置，不是整轮时间上限。 |
+
+用 `--event stalled --print` 找停滞点。停滞快照不会中止或重试请求；同一次请求后来恢复也会保留记录。`summary.json` 的 `model_transport_no_terminal_in_snapshot` 指向快照内缺少结束事件的最后一条记录。可能仍在运行、日志不完整或进程已结束；Android 用 `adb shell dumpsys activity exit-info com.example.aicove_flutter` 按时间和 `pid` 对照退出记录。新增事件只记标识、状态及计数，不含请求头、地址、正文或异常原文。
+
 ### 日志也辅助日常开发与交付
 
 涉及运行时行为的新功能/修复，检查关键操作能否被关联、等待与跳过是否有原因、失败/取消是否有记录；复用现有 Port 和受控字段，不为排查新增逐帧写盘或敏感正文。对用户报告只给结论、关键证据与验收状态，不要求用户理解编号或阅读整包日志。

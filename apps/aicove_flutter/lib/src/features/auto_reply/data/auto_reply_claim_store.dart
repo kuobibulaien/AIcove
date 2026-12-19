@@ -77,7 +77,24 @@ class AutoReplyClaimStore {
     required String triggerId,
     required String claimedBy,
     DateTime? now,
-  }) async {
+  }) => _tryClaim(triggerId, claimedBy, lease, now);
+
+  // Separate, short-lived keys in the same local-only table. Unlike a delivery
+  // claim these never enter completed_at. SQLite arbitrates across engines and
+  // the owner token prevents a late finally from deleting a successor's lease.
+  static const mediaLease = Duration(seconds: 130);
+  static const _mediaPrefix = 'local.bg_media_lease.';
+  static String mediaKey(String messageId) => '$_mediaPrefix$messageId';
+
+  Future<String?> tryClaimMedia(String messageId, {DateTime? now}) =>
+      _tryClaim(mediaKey(messageId), 'media', mediaLease, now);
+
+  Future<String?> _tryClaim(
+    String triggerId,
+    String claimedBy,
+    Duration lifetime,
+    DateTime? now,
+  ) async {
     final normalizedTriggerId = triggerId.trim();
     if (normalizedTriggerId.isEmpty) return null;
     final token = '$claimedBy#${_random.nextInt(1 << 32).toRadixString(36)}'
@@ -95,7 +112,7 @@ class AutoReplyClaimStore {
         Variable.withString(normalizedTriggerId),
         Variable.withString(token),
         Variable.withInt(timestamp),
-        Variable.withInt(timestamp - lease.inMilliseconds),
+        Variable.withInt(timestamp - lifetime.inMilliseconds),
       ],
       updateKind: UpdateKind.insert,
     );
@@ -224,7 +241,7 @@ class AutoReplyClaimStore {
     }
     final leaseEndsAt = DateTime.fromMillisecondsSinceEpoch(
       row.data['claimed_at'] as int,
-    ).add(lease);
+    ).add(triggerId.startsWith(_mediaPrefix) ? mediaLease : lease);
     return leaseEndsAt.isAfter(now ?? DateTime.now())
         ? AutoReplyClaimHeld(leaseEndsAt)
         : const AutoReplyClaimFree();

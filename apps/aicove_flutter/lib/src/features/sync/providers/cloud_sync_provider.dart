@@ -247,6 +247,21 @@ class CloudSyncController extends StateNotifier<CloudProgress> {
     return _engine!.previewConflicts();
   }
 
+  Future<List<Map<String, dynamic>>> quarantined() async {
+    await _connecting;
+    final engine = _engine;
+    if (engine == null) throw const CloudSyncFailure('请先登录账号');
+    return engine.local.quarantined();
+  }
+
+  Future<void> retryQuarantined(String kind, String id) async {
+    await _connecting;
+    final engine = _engine;
+    if (engine == null) throw const CloudSyncFailure('请先登录账号');
+    await engine.local.retryQuarantined(kind, id);
+    await synchronize();
+  }
+
   Future<void> resolve(
     Map<String, dynamic> preview,
     String id,

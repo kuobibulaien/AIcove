@@ -4,9 +4,12 @@ import 'dart:io';
 import 'package:archive/archive.dart';
 import 'package:drift/drift.dart';
 import 'package:path/path.dart' as p;
+import 'package:uuid/uuid.dart';
 
 import 'transfer_safety.dart';
 import '../../../core/database/converters/database_converters.dart';
+import '../../../core/sync/cloud_local_write.dart';
+import '../../agent_context/domain/silly_tavern_preset_parser.dart';
 import '../../context/domain/context_summary.dart';
 import '../models/export_format.dart';
 import '../../../core/database/database.dart';
@@ -23,6 +26,8 @@ class ConversationImporter {
   final MessageBlockRepository _blockRepo;
   final Future<Directory> Function() _temporaryDirectoryResolver;
   final Future<Directory> Function() _documentsDirectoryResolver;
+
+  static final RegExp _validPresetIdPattern = RegExp(r'^st_preset_[a-f0-9]{24}$');
 
   ConversationImporter({
     required ConversationRepository convRepo,
@@ -240,7 +245,8 @@ class ConversationImporter {
       final filesDir = await filesRoot.createTemp('import_');
       jobFiles = filesDir;
 
-      final result = await _convRepo.transaction(() async {
+      final referencedPresetIds = <String>{};
+      var result = await _convRepo.transaction(() async {
         // (注释已丢失)
         report(const ImportProgress(
           ImportPhase.importing,
@@ -393,6 +399,13 @@ class ConversationImporter {
               scopes.contains(SyncScope.characterSettings)) {
             await _mergeSettings(conv, newConvId, fileMapping,
                 merge: resolution == ImportConflictResolution.merge);
+          }
+          if (scopes.contains(SyncScope.characterSettings)) {
+            final recipeId = conv['recipe_id'];
+            if (recipeId is String &&
+                _validPresetIdPattern.hasMatch(recipeId.trim())) {
+              referencedPresetIds.add(recipeId.trim());
+            }
           }
           importedConvIds.add(newConvId);
 
@@ -551,6 +564,21 @@ class ConversationImporter {
       });
       committed = result.conflicts.isEmpty;
       if (committed) {
+        if (referencedPresetIds.isNotEmpty) {
+          final restoredPresets = await _restoreBundledTavernPresets(
+            importDir,
+            referencedPresetIds,
+          );
+          if (restoredPresets > 0) {
+            result = ImportResult(
+              conversationIds: result.conversationIds,
+              messagesImported: result.messagesImported,
+              filesImported: result.filesImported + restoredPresets,
+              skipped: result.skipped,
+              conflicts: result.conflicts,
+            );
+          }
+        }
         report(const ImportProgress(ImportPhase.done, 1.0, message: '导入完成'));
       }
       return result;
@@ -1065,6 +1093,74 @@ class ConversationImporter {
         ));
       }
     }
+  }
+  Future<int> _restoreBundledTavernPresets(
+    Directory importDir,
+    Set<String> presetIds,
+  ) async {
+    final bundledDir = Directory(p.join(importDir.path, 'tavern_presets'));
+    if (!await bundledDir.exists()) return 0;
+    final appDir = await _documentsDirectoryResolver();
+    final targetDir =
+        Directory(p.join(appDir.path, 'aicove', 'sillytavern_presets'));
+    const parser = SillyTavernPresetParser();
+    var restored = 0;
+
+    bool isValidEnvelope(String content, String expectedId) {
+      try {
+        final decoded = jsonDecode(content);
+        if (decoded is! Map) return false;
+        final envelope = Map<String, dynamic>.from(decoded);
+        if (envelope['id'] != expectedId) return false;
+        final rawPreset = envelope['rawPreset'];
+        if (rawPreset is! Map) return false;
+        parser.parseMap(
+          Map<String, dynamic>.from(rawPreset),
+          sourceFileName:
+              envelope['sourceFileName']?.toString() ?? 'preset.json',
+          storedId: expectedId,
+          storedName: envelope['name']?.toString(),
+          importedAt:
+              DateTime.tryParse(envelope['importedAt']?.toString() ?? ''),
+          regexAuthorized: envelope['regexAuthorized'] == true,
+          compatibilityData: Map<String, dynamic>.from(
+            envelope['compatibilityData'] as Map? ?? const {},
+          ),
+        );
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    for (final presetId in presetIds) {
+      if (!_validPresetIdPattern.hasMatch(presetId)) continue;
+      final sourceFile = File(p.join(bundledDir.path, '$presetId.json'));
+      if (!await sourceFile.exists()) continue;
+      final sourceContent = await sourceFile.readAsString();
+      if (!isValidEnvelope(sourceContent, presetId)) continue;
+
+      final targetFile = File(p.join(targetDir.path, '$presetId.json'));
+      if (await targetFile.exists()) {
+        try {
+          final existingContent = await targetFile.readAsString();
+          if (isValidEnvelope(existingContent, presetId)) {
+            continue;
+          }
+        } catch (_) {
+          // 目标设备上的旧文件损坏时允许用备份中的完好副本恢复。
+        }
+      }
+      await cloudLocalWrite(() async {
+        await targetDir.create(recursive: true);
+        final temp = File('${targetFile.path}.backup-${const Uuid().v4()}.tmp');
+        await temp.writeAsString(sourceContent, flush: true);
+        await temp.rename(targetFile.path);
+        notifyExternalSyncChange();
+      });
+      restored++;
+    }
+    return restored;
   }
 }
 

@@ -240,7 +240,7 @@ void main() {
     expect(retry.isOverdue(retry.nextFireAt), isTrue);
   });
 
-  test('cached triggers register without network while live tasks require it', () async {
+  test('only text and local sticker caches register without network', () async {
     await start(const AutoReplySettings(quietHoursEnabled: false));
     const channel = MethodChannel(
       'be.tramckrijte.workmanager/foreground_channel_work_manager',
@@ -254,7 +254,8 @@ void main() {
     addTearDown(() => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, null));
     final controller = container.read(autoReplyTriggersProvider.notifier);
-    for (final cache in <String?>['ready to deliver', null]) {
+    for (final cache in <String?>['ready to deliver', '<sticker tag="开心"/>',
+      '<tts>hi</tts>', '<image>sky</image>', null]) {
       await controller.createTrigger(
         title: 'network', type: AutoReplyTriggerType.fixed,
         nextFireAt: DateTime.now().add(const Duration(hours: 1)),
@@ -264,7 +265,7 @@ void main() {
     }
     final registered = calls.where((call) => call.method == 'registerOneOffTask').toList();
     expect(registered.map((call) => (call.arguments as Map)['networkType']),
-        ['not_required', 'connected']);
+        ['not_required', 'not_required', 'connected', 'connected', 'connected']);
     await BackgroundService.scheduleOneOffTask(
       uniqueName: 'default-network', delay: const Duration(hours: 1), inputData: {},
     );
