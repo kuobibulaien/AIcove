@@ -1,4 +1,4 @@
-name: 💡 功能建议（Feature Request）
+name: 功能建议（Feature Request）
 description: 有好点子或希望支持的新能力？欢迎提出来讨论
 title: "[建议] "
 labels: ["enhancement"]
@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        欢迎分享你的想法！简单说清楚你的使用场景，更容易被采纳～
+        欢迎分享你的想法！简单说清楚你的使用场景，更容易被采纳。
 
   - type: textarea
     id: scenario
