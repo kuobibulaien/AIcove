@@ -1,0 +1,60 @@
+name: 🐛 问题反馈（Bug Report）
+description: 遇到闪退、报错、同步异常或界面显示问题？点这里反馈
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！填写以下信息能帮我们更快定位和修复问题。
+        （切勿粘贴你的 API Key 或个人隐私聊天正文）
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 使用平台
+      options:
+        - Android
+        - macOS (Apple Silicon)
+        - Windows (x64)
+        - iOS (侧载)
+        - 多端同步（请在下文写明两端平台）
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本
+      description: 可在 Releases 下载页或应用内查看版本号
+      placeholder: 例如：0.5.6
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 遇到了什么问题？
+      description: 尽量用直白的话描述你看到的情况和预期结果
+      placeholder: 例如：在局域网同步页面点击同步时提示「设备暂不可达」……
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 如何复现（可选）
+      placeholder: |
+        1. 打开某个页面……
+        2. 点击……
+        3. 出现报错或异常……
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 报错信息、截图或诊断日志（可选）
+      description: |
+        - 模型报错：可直接点弹窗里的「一键复制」贴在这里
+        - 局域网同步问题：可在「局域网同步」页导出脱敏连接诊断日志作为附件拖进来
+        - 其他运行异常：可在「设置 → 调试」导出受控诊断包
+      placeholder: 贴入报错原文或直接拖拽截图 / 脱敏日志文件

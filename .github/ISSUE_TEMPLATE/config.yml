@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 🌐 互动介绍页
+    url: https://app.aicove.online
+    about: 体验 AIcove 互动绘本与产品介绍页
+  - name: 📦 下载最新版本
+    url: https://github.com/kuobibulaien/AIcove/releases
+    about: 前往 Releases 获取 Android / macOS / Windows / iOS 最新安装包
+  - name: 💬 内测交流 QQ 群：1121312961
+    url: https://github.com/kuobibulaien/AIcove#交流反馈
+    about: 使用疑问、日常交流与快速反馈欢迎加群（1121312961）

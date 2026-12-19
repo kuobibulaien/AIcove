@@ -1,0 +1,31 @@
+name: 💡 功能建议（Feature Request）
+description: 有好点子或希望支持的新能力？欢迎提出来讨论
+title: "[建议] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎分享你的想法！简单说清楚你的使用场景，更容易被采纳～
+
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 你想解决什么场景或痛点？
+      placeholder: 例如：希望在给角色配多个音色预设时，可以……
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你期待的样子
+      placeholder: 描述你希望的交互方式或效果
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充说明或参考截图（可选）
+      placeholder: 如有参考图或其他细节可以贴在这里
